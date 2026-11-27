@@ -49,27 +49,45 @@ class Member(models.Model):
 
     @property
     def total_paid_contributions(self):
-        # Sum of verified payments
-        from treasury.models import Payment
-        total = Payment.objects.filter(
-            member=self, verified=True
-        ).aggregate(models.Sum('amount_paid'))['amount_paid__sum']
-        return Decimal(str(total or 0.00))
+        """Total standard GW contributions paid (excluding fines)."""
+        if not self.pk:
+            return Decimal('0.00')
+        from treasury.services.reconciliation import get_member_ledger_summary
+        return get_member_ledger_summary(self)['summary']['total_paid']
 
     @property
     def total_fines_incurred(self):
-        from treasury.models import Payment
-        total = Payment.objects.filter(
-            member=self, verified=True, is_late=True
-        ).aggregate(models.Sum('late_fine_amount'))['late_fine_amount__sum']
-        return Decimal(str(total or 0.00))
+        """Total late payment fines incurred across all started/paid GWs (paid + unpaid)."""
+        if not self.pk:
+            return Decimal('0.00')
+        from treasury.services.reconciliation import get_member_ledger_summary
+        return get_member_ledger_summary(self)['summary']['total_fines']
+
+    @property
+    def total_fines_paid(self):
+        """Total late payment fines settled in cash/rollover."""
+        if not self.pk:
+            return Decimal('0.00')
+        from treasury.services.reconciliation import get_member_ledger_summary
+        return get_member_ledger_summary(self)['summary']['total_fines_paid']
+
+    @property
+    def total_outstanding_due(self):
+        """Total strictly overdue balance (unpaid/partial contributions + unpaid fines on started GWs)."""
+        if not self.pk:
+            return Decimal('0.00')
+        from treasury.services.reconciliation import get_member_ledger_summary
+        return get_member_ledger_summary(self)['summary']['overdue_due']
 
     @property
     def net_profit_loss(self):
         """
-        Net Profit/Loss = Total Prizes Won - (Total Standard Contributions Paid + Total Fines Paid)
+        Net Profit/Loss = Total Prizes Won - (Total Standard Contributions Paid + Total Fines Incurred)
         """
-        return self.total_prizes_won - self.total_paid_contributions - self.total_fines_incurred
+        if not self.pk:
+            return Decimal('0.00')
+        from treasury.services.reconciliation import get_member_ledger_summary
+        return get_member_ledger_summary(self)['summary']['net_pl']
 
 
 class Gameweek(models.Model):

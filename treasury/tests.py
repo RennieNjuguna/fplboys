@@ -341,12 +341,17 @@ class TreasuryFinancialTests(TestCase):
         self.assertFalse(p4.is_late)
 
     def test_partial_payment_ledger_status(self):
-        """Paying Ksh. 83.33 results in PARTIAL status and balance due of 66.67"""
+        """Paying Ksh. 83.33 results in PARTIAL status (66.67 fee balance pre-kickoff, +50 fine once GW starts)"""
+        # Before kickoff, partial payment owes only remaining contribution 66.67
+        self.gw3.status = 'upcoming'
+        self.gw3.deadline_time = timezone.now() + timedelta(days=2)
+        self.gw3.save()
+
         Payment.objects.create(
             member=self.m1,
             gameweek=self.gw3,
             amount_paid=Decimal('83.33'),
-            timestamp_received=self.deadline - timedelta(hours=1),
+            timestamp_received=self.gw3.deadline_time - timedelta(hours=1),
             mpesa_code="PARTIAL83"
         )
         matrix = build_financial_ledger_matrix(max_gws=3)
@@ -355,7 +360,20 @@ class TreasuryFinancialTests(TestCase):
 
         self.assertEqual(cell_gw3['status'], 'PARTIAL')
         self.assertEqual(cell_gw3['amount_paid'], Decimal('83.33'))
+        self.assertEqual(cell_gw3['contrib_remaining'], Decimal('66.67'))
         self.assertEqual(cell_gw3['balance_due'], Decimal('66.67'))
+
+        # Once GW3 officially starts, incomplete contribution incurs Ksh. 50 late fine (66.67 + 50 = 116.67)
+        self.gw3.status = 'active'
+        self.gw3.deadline_time = timezone.now() - timedelta(hours=3)
+        self.gw3.save()
+        matrix_started = build_financial_ledger_matrix(max_gws=3)
+        row_m1_started = next(r for r in matrix_started['rows'] if r['member'] == self.m1)
+        cell_gw3_started = next(c for c in row_m1_started['cells'] if c['gw_id'] == self.gw3.id)
+
+        self.assertEqual(cell_gw3_started['status'], 'PARTIAL')
+        self.assertEqual(cell_gw3_started['fine_applied'], Decimal('50.00'))
+        self.assertEqual(cell_gw3_started['balance_due'], Decimal('116.67'))
 
     def test_excess_payment_300_disbursement_via_portal(self):
         """Posting Ksh. 300 in portal when GW1 is paid disburses Ksh. 150 to GW2 and Ksh. 150 to GW3"""

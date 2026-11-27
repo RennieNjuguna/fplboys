@@ -276,7 +276,7 @@
                                     {{ tx.member.manager_name }}
                                 </td>
                                 <td class="px-4 py-3 text-center font-mono font-bold text-emerald-400 text-sm">
-                                    Ksh. {{ tx.amount|floatformat:0 }}
+                                    Ksh. {{ tx.amount|floatformat:-2 }}
                                 </td>
                                 <td class="px-4 py-3 font-mono text-gray-300">
                                     <span class="text-white font-semibold">{{ tx.mpesa_code|default:"-" }}</span>
@@ -288,9 +288,9 @@
                                     {{ tx.allocations_summary_text }}
                                 </td>
                                 <td class="px-4 py-3 text-center">
-                                    {% if tx.is_late %}
-                                    <span class="bg-amber-950 text-amber-300 border border-amber-800 px-2 py-0.5 rounded text-[10px] font-bold">
-                                        Late (+{{ tx.total_fines|floatformat:0 }})
+                                    {% if tx.fines_settled > 0 or tx.is_late %}
+                                    <span class="bg-amber-950 text-amber-300 border border-amber-800 px-2 py-0.5 rounded text-[10px] font-bold whitespace-nowrap">
+                                        Late ({% if tx.fines_settled > 0 %}+{{ tx.fines_settled|floatformat:-2 }} settled{% else %}{{ tx.fines_triggered|floatformat:-2 }} fine due{% endif %})
                                     </span>
                                     {% else %}
                                     <span class="bg-emerald-950 text-emerald-300 border border-emerald-800 px-2 py-0.5 rounded text-[10px] font-bold">

@@ -9,6 +9,7 @@ from treasury.models import (
     PrizePayout,
     PaymentTransaction,
     TransactionAllocation,
+    MemberGameweekExemption,
     WAIVED_FINE_GAMEWEEKS
 )
 
@@ -130,21 +131,40 @@ def allocate_payment_with_rollover(
             )
 
         # First check and settle any unpaid late fines if funds are provided
+        pardoned_gw_ids = set(
+            MemberGameweekExemption.objects.filter(
+                member=member, exemption_type='GW_PARDON', is_active=True
+            ).values_list('gameweek_id', flat=True)
+        )
+        waived_gw_ids = set(
+            MemberGameweekExemption.objects.filter(
+                member=member, exemption_type='FINE_WAIVER', is_active=True
+            ).values_list('gameweek_id', flat=True)
+        )
+
         unpaid_fine_payments = Payment.objects.filter(
             member=member,
+            verified=True,
             is_late=True,
-            fine_paid=False
-        ).exclude(gameweek__number__in=WAIVED_FINE_GAMEWEEKS).order_by('gameweek__number')
+            fine_paid=False,
+            fine_waived=False,
+            late_fine_amount__gt=Decimal('0.00'),
+        ).exclude(gameweek__number__in=WAIVED_FINE_GAMEWEEKS).exclude(
+            gameweek__number__lt=getattr(member, 'joined_gameweek', 1)
+        ).exclude(gameweek_id__in=pardoned_gw_ids | waived_gw_ids).order_by('gameweek__number')
 
         for fine_p in unpaid_fine_payments:
-            fine_due = fine_p.late_fine_amount or Decimal('50.00')
-            if remaining_balance >= fine_due:
-                fine_p.fine_paid = True
-                fine_p.save(update_fields=['fine_paid'])
+            if remaining_balance <= Decimal('0.00'):
+                break
+            fine_due = fine_p.fine_balance_due
+            if fine_due <= Decimal('0.00'):
+                continue
+            fine_pay = min(remaining_balance, fine_due)
+            if fine_pay > Decimal('0.00'):
                 TransactionAllocation.objects.create(
                     transaction=transaction_obj,
                     payment=fine_p,
-                    amount=fine_due,
+                    amount=fine_pay,
                     allocation_type='LATE_FINE'
                 )
                 if is_prize:
@@ -152,12 +172,15 @@ def allocate_payment_with_rollover(
                         member=member,
                         gameweek=fine_p.gameweek,
                         transaction=transaction_obj,
-                        amount=fine_due,
+                        amount=fine_pay,
                         payout_method='REINVESTED',
                         notes=f"Reinvested prize into GW {fine_p.gameweek.number} late fine",
                         disbursed_at=timestamp
                     )
-                remaining_balance -= fine_due
+                if fine_pay >= fine_due:
+                    fine_p.fine_paid = True
+                    fine_p.save(update_fields=['fine_paid'])
+                remaining_balance -= fine_pay
                 if fine_p not in created_payments:
                     created_payments.append(fine_p)
 
@@ -165,20 +188,27 @@ def allocate_payment_with_rollover(
         for gw in candidate_gws:
             if remaining_balance <= Decimal('0.00'):
                 break
+            if gw.id in pardoned_gw_ids:
+                continue
 
             existing_payment = Payment.objects.filter(member=member, gameweek=gw).first()
             current_paid = existing_payment.amount_paid if existing_payment else Decimal('0.00')
 
             if current_paid >= standard_rate:
-                if existing_payment and existing_payment.is_late and not existing_payment.fine_paid and gw.number not in WAIVED_FINE_GAMEWEEKS:
-                    fine_due = existing_payment.late_fine_amount or Decimal('50.00')
-                    if remaining_balance >= fine_due:
-                        existing_payment.fine_paid = True
-                        existing_payment.save(update_fields=['fine_paid'])
+                if (
+                    existing_payment
+                    and existing_payment.is_late
+                    and not existing_payment.fine_paid
+                    and not existing_payment.is_fine_waived
+                    and gw.number not in WAIVED_FINE_GAMEWEEKS
+                ):
+                    fine_due = existing_payment.fine_balance_due
+                    fine_pay = min(remaining_balance, fine_due)
+                    if fine_pay > Decimal('0.00'):
                         TransactionAllocation.objects.create(
                             transaction=transaction_obj,
                             payment=existing_payment,
-                            amount=fine_due,
+                            amount=fine_pay,
                             allocation_type='LATE_FINE'
                         )
                         if is_prize:
@@ -186,12 +216,15 @@ def allocate_payment_with_rollover(
                                 member=member,
                                 gameweek=gw,
                                 transaction=transaction_obj,
-                                amount=fine_due,
+                                amount=fine_pay,
                                 payout_method='REINVESTED',
                                 notes=f"Reinvested prize into GW {gw.number} late fine",
                                 disbursed_at=timestamp
                             )
-                        remaining_balance -= fine_due
+                        if fine_pay >= fine_due:
+                            existing_payment.fine_paid = True
+                            existing_payment.save(update_fields=['fine_paid'])
+                        remaining_balance -= fine_pay
                         if existing_payment not in created_payments:
                             created_payments.append(existing_payment)
                 continue  # Already fully paid, rollover to next GW
@@ -215,7 +248,7 @@ def allocate_payment_with_rollover(
                 if existing_payment.amount_paid > standard_rate:
                     existing_payment.amount_paid = standard_rate
 
-                if timestamp:
+                if timestamp and (not existing_payment.timestamp_received or timestamp > existing_payment.timestamp_received):
                     existing_payment.timestamp_received = timestamp
 
                 if not existing_payment.transaction:
@@ -240,7 +273,6 @@ def allocate_payment_with_rollover(
                     existing_payment.notes = f"{existing_payment.notes}; {notes}".strip('; ')
 
                 existing_payment.verified = verified
-                existing_payment.save()
 
                 TransactionAllocation.objects.create(
                     transaction=transaction_obj,
@@ -248,6 +280,7 @@ def allocate_payment_with_rollover(
                     amount=allocating,
                     allocation_type='CONTRIBUTION'
                 )
+                existing_payment.save()
                 target_payment = existing_payment
                 created_payments.append(existing_payment)
             else:
@@ -292,15 +325,20 @@ def allocate_payment_with_rollover(
             remaining_balance -= allocating
 
             # Settle late fine on this gameweek if applicable BEFORE rolling over to next gameweek!
-            if target_payment and target_payment.is_late and not target_payment.fine_paid and gw.number not in WAIVED_FINE_GAMEWEEKS:
-                fine_due = target_payment.late_fine_amount or Decimal('50.00')
-                if remaining_balance >= fine_due:
-                    target_payment.fine_paid = True
-                    target_payment.save(update_fields=['fine_paid'])
+            if (
+                target_payment
+                and target_payment.is_late
+                and not target_payment.fine_paid
+                and not target_payment.is_fine_waived
+                and gw.number not in WAIVED_FINE_GAMEWEEKS
+            ):
+                fine_due = target_payment.fine_balance_due
+                fine_pay = min(remaining_balance, fine_due)
+                if fine_pay > Decimal('0.00'):
                     TransactionAllocation.objects.create(
                         transaction=transaction_obj,
                         payment=target_payment,
-                        amount=fine_due,
+                        amount=fine_pay,
                         allocation_type='LATE_FINE'
                     )
                     if is_prize:
@@ -308,12 +346,15 @@ def allocate_payment_with_rollover(
                             member=member,
                             gameweek=gw,
                             transaction=transaction_obj,
-                            amount=fine_due,
+                            amount=fine_pay,
                             payout_method='REINVESTED',
                             notes=f"Reinvested prize into GW {gw.number} late fine",
                             disbursed_at=timestamp
                         )
-                    remaining_balance -= fine_due
+                    if fine_pay >= fine_due:
+                        target_payment.fine_paid = True
+                        target_payment.save(update_fields=['fine_paid'])
+                    remaining_balance -= fine_pay
 
         source_desc = "prize winnings" if is_prize else f"payment of Ksh. {total_amount}"
         start_gw_num = first_allocated_gw.number if first_allocated_gw else (candidate_gws[0].number if candidate_gws else 1)
@@ -339,6 +380,7 @@ def delete_payment_transaction(tx: PaymentTransaction):
         if tx.transaction_type == 'PRIZE_ROLLOVER':
             for alloc in tx.allocation_records.all():
                 PrizePayout.objects.filter(
+                    transaction__isnull=True,
                     member=tx.member,
                     gameweek=alloc.payment.gameweek,
                     payout_method='REINVESTED'
@@ -354,22 +396,31 @@ def delete_payment_transaction(tx: PaymentTransaction):
             fine_reverted = False
 
             for alloc in alloc_list:
-                if alloc.allocation_type == 'LATE_FINE':
+                if alloc.allocation_type in ('LATE_FINE', 'FINE'):
                     fine_reverted = True
                 else:
                     contrib_deduct += alloc.amount
                 alloc.delete()
 
-            if fine_reverted:
-                p.fine_paid = False
-
             p.amount_paid = max(Decimal('0.00'), p.amount_paid - contrib_deduct)
 
-            has_active_fine = bool(p.is_late and p.late_fine_amount > Decimal('0.00') and p.fine_paid)
-            if p.amount_paid <= Decimal('0.00') and not has_active_fine:
+            remaining_allocs = p.allocation_records.exclude(transaction=tx).select_related('transaction')
+            remaining_contrib_allocs = [a for a in remaining_allocs if a.allocation_type == 'CONTRIBUTION']
+            remaining_fine_sum = sum(
+                (a.amount for a in remaining_allocs if a.allocation_type in ('LATE_FINE', 'FINE')),
+                Decimal('0.00')
+            )
+
+            if fine_reverted:
+                p.fine_paid = (remaining_fine_sum >= p.late_fine_amount and p.late_fine_amount > Decimal('0.00'))
+
+            if remaining_contrib_allocs:
+                p.timestamp_received = max(a.transaction.timestamp_received for a in remaining_contrib_allocs)
+
+            has_active_fine = bool(p.is_late and not p.is_fine_waived and p.late_fine_amount > Decimal('0.00') and p.fine_paid)
+            if p.amount_paid <= Decimal('0.00') and not has_active_fine and remaining_fine_sum <= Decimal('0.00'):
                 p.delete()
             else:
-                remaining_allocs = p.allocation_records.exclude(transaction=tx).select_related('transaction')
                 if remaining_allocs.exists():
                     p.transaction = remaining_allocs.first().transaction
                     codes = []
@@ -494,8 +545,11 @@ def audit_and_fix_neglected_fines(member: Member = None) -> list:
     """
     repairs = []
     payments_qs = Payment.objects.filter(
+        verified=True,
         is_late=True,
-        fine_paid=False
+        fine_paid=False,
+        fine_waived=False,
+        late_fine_amount__gt=Decimal('0.00'),
     ).exclude(gameweek__number__in=WAIVED_FINE_GAMEWEEKS).order_by('member_id', 'gameweek__number')
 
     if member:
@@ -503,7 +557,9 @@ def audit_and_fix_neglected_fines(member: Member = None) -> list:
 
     with transaction.atomic():
         for late_p in payments_qs:
-            fine_needed = late_p.late_fine_amount or Decimal('50.00')
+            if late_p.is_fine_waived or late_p.gameweek.number < getattr(late_p.member, 'joined_gameweek', 1):
+                continue
+            fine_needed = late_p.fine_balance_due
             if fine_needed <= Decimal('0.00'):
                 continue
 

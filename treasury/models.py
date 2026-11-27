@@ -75,31 +75,107 @@ class PaymentTransaction(models.Model):
 
     @property
     def is_late(self):
-        """Returns True if any of its allocated GW payments incurred a late fine"""
+        """
+        Returns True if this specific transaction either:
+        1. Settles a late fine (LATE_FINE / FINE allocation), or
+        2. Delivered a CONTRIBUTION allocation strictly after the target GW's kickoff (non-waived, non-pardoned).
+        """
+        records = list(self.allocation_records.select_related('payment__gameweek', 'payment__member'))
+        if records:
+            for r in records:
+                p = r.payment
+                gw = p.gameweek
+                if r.allocation_type in ('LATE_FINE', 'FINE'):
+                    return True
+                if gw.number in WAIVED_FINE_GAMEWEEKS or gw.number < getattr(p.member, 'joined_gameweek', 1):
+                    continue
+                if p.is_fine_waived:
+                    continue
+                if gw.start_time and self.timestamp_received and self.timestamp_received > gw.start_time:
+                    return True
+            return False
         return self.allocations.filter(is_late=True).exists()
 
     @property
+    def fines_settled(self):
+        """Total late fines actually settled/paid inside this transaction."""
+        val = self.allocation_records.filter(allocation_type__in=['LATE_FINE', 'FINE']).aggregate(
+            models.Sum('amount')
+        )['amount__sum']
+        return Decimal(str(val or '0.00'))
+
+    @property
+    def fines_triggered(self):
+        """Total late fines incurred on GWs where this specific transaction paid late (paid or unpaid)."""
+        records = list(self.allocation_records.select_related('payment__gameweek', 'payment__member'))
+        if not records:
+            total = self.allocations.filter(is_late=True, fine_waived=False).aggregate(
+                models.Sum('late_fine_amount')
+            )['late_fine_amount__sum']
+            return Decimal(str(total or '0.00'))
+
+        seen_gws = set()
+        total = Decimal('0.00')
+        for r in records:
+            p = r.payment
+            gw = p.gameweek
+            if gw.id in seen_gws:
+                continue
+            if r.allocation_type in ('LATE_FINE', 'FINE'):
+                seen_gws.add(gw.id)
+                total += r.amount
+                continue
+            if gw.number in WAIVED_FINE_GAMEWEEKS or gw.number < getattr(p.member, 'joined_gameweek', 1):
+                continue
+            if p.is_fine_waived:
+                continue
+            if gw.start_time and self.timestamp_received and self.timestamp_received > gw.start_time:
+                seen_gws.add(gw.id)
+                total += p.late_fine_amount if p.late_fine_amount > Decimal('0.00') else Decimal('50.00')
+        return total
+
+    @property
     def total_fines(self):
-        """Total late fines assessed on this transaction"""
-        total = self.allocations.aggregate(models.Sum('late_fine_amount'))['late_fine_amount__sum']
-        return Decimal(str(total or 0.00))
+        """Total late fines settled or triggered by this transaction."""
+        settled = self.fines_settled
+        if settled > Decimal('0.00'):
+            return settled
+        return self.fines_triggered
 
     @property
     def allocations_list(self):
         """Returns ordered list of per-GW allocations"""
         return self.allocations.select_related('gameweek').order_by('gameweek__number')
 
+    @staticmethod
+    def _format_ksh(amount: Decimal) -> str:
+        val = Decimal(str(amount or '0.00')).quantize(Decimal('0.01'))
+        if val == val.to_integral_value():
+            return f"Ksh. {int(val):,}"
+        return f"Ksh. {val:,.2f}"
+
     @property
     def allocations_summary_text(self):
-        """Returns a clean summary string like: GW 1 (150) • GW 2 (150) • GW 3 (100)"""
-        records = list(self.allocation_records.select_related('payment__gameweek').order_by('payment__gameweek__number'))
+        """Returns a clean summary string like: GW 1 (Ksh. 150) • GW 2 (Ksh. 150) • GW 7 (Ksh. 50 Fine)"""
+        records = list(
+            self.allocation_records.select_related('payment__gameweek').order_by(
+                'payment__gameweek__number', 'allocation_type', 'id'
+            )
+        )
         if records:
-            return " • ".join([f"GW {r.payment.gameweek.number} (Ksh. {r.amount:,.0f})" for r in records])
+            parts = []
+            for r in records:
+                amt_txt = self._format_ksh(r.amount)
+                if r.allocation_type in ('LATE_FINE', 'FINE'):
+                    parts.append(f"GW {r.payment.gameweek.number} ({amt_txt} Fine)")
+                else:
+                    parts.append(f"GW {r.payment.gameweek.number} ({amt_txt})")
+            return " • ".join(parts)
         allocs = list(self.allocations_list)
         if not allocs:
             gw_num = self.starting_gameweek.number if self.starting_gameweek else 1
-            return f"GW {gw_num} (Ksh. {self.amount:,.0f})"
-        return " • ".join([f"GW {a.gameweek.number} (Ksh. {a.amount_paid:,.0f})" for a in allocs])
+            return f"GW {gw_num} ({self._format_ksh(self.amount)})"
+        return " • ".join([f"GW {a.gameweek.number} ({self._format_ksh(a.amount_paid)})" for a in allocs])
 
 
 class Payment(models.Model):
@@ -153,6 +229,16 @@ class Payment(models.Model):
         default=False,
         help_text="Whether the late fine (Ksh. 50) has been paid/settled by the member"
     )
+    fine_waived = models.BooleanField(
+        default=False,
+        help_text="True if late fine was explicitly waived (never reinstated on reconciliation)"
+    )
+    fine_waived_reason = models.CharField(
+        max_length=255,
+        blank=True,
+        default="",
+        help_text="Reason for fine waiver or pardon"
+    )
     notes = models.TextField(blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -167,39 +253,104 @@ class Payment(models.Model):
         late_tag = " [LATE]" if self.is_late else ""
         return f"{self.member.manager_name} - GW {self.gameweek.number} - Ksh. {self.amount_paid}{late_tag}"
 
+    def get_active_exemption(self):
+        """Returns active MemberGameweekExemption for this (member, gameweek) if one exists."""
+        if not self.member_id or not self.gameweek_id:
+            return None
+        return MemberGameweekExemption.objects.filter(
+            member_id=self.member_id,
+            gameweek_id=self.gameweek_id,
+            is_active=True
+        ).first()
+
     def check_is_late(self):
         """
         Check if payment was received strictly after the gameweek starts (when the first match kicks off).
-        Waiver gameweeks (GW1, GW2, GW19, GW38) never incur late fines.
+        Waiver gameweeks (GW1, GW2, GW19, GW38) and GW pardons never incur late fines.
+        When TransactionAllocation records exist, evaluates exact timestamps of all CONTRIBUTION allocations.
         """
         if self.gameweek and self.gameweek.number in WAIVED_FINE_GAMEWEEKS:
             return False
-        if self.gameweek and self.gameweek.start_time and self.timestamp_received:
+        if self.member and self.gameweek and self.gameweek.number < getattr(self.member, 'joined_gameweek', 1):
+            return False
+        exemption = self.get_active_exemption()
+        if exemption and exemption.exemption_type == 'GW_PARDON':
+            return False
+
+        if not (self.gameweek and self.gameweek.start_time):
+            return False
+
+        if self.pk:
+            contrib_allocs = list(
+                self.allocation_records.filter(allocation_type='CONTRIBUTION').select_related('transaction')
+            )
+            if contrib_allocs:
+                return any(
+                    a.transaction and a.transaction.timestamp_received and a.transaction.timestamp_received > self.gameweek.start_time
+                    for a in contrib_allocs
+                )
+
+        if self.timestamp_received:
             return self.timestamp_received > self.gameweek.start_time
         return False
 
     @property
+    def is_fine_waived(self) -> bool:
+        if self.gameweek and self.gameweek.number in WAIVED_FINE_GAMEWEEKS:
+            return True
+        if self.fine_waived:
+            return True
+        exemption = self.get_active_exemption()
+        return bool(exemption and exemption.is_active)
+
+    @property
+    def fine_paid_amount(self) -> Decimal:
+        """Exact amount of late fine paid for this GW payment."""
+        if not self.is_late or self.is_fine_waived or self.late_fine_amount <= Decimal('0.00'):
+            return Decimal('0.00')
+        if self.pk:
+            fine_alloc = self.allocation_records.filter(
+                allocation_type__in=['LATE_FINE', 'FINE']
+            ).aggregate(total=models.Sum('amount'))['total']
+            if fine_alloc:
+                return min(self.late_fine_amount, Decimal(str(fine_alloc)))
+        if self.fine_paid:
+            return self.late_fine_amount
+        if self.amount_paid > Decimal('150.00'):
+            return min(self.late_fine_amount, self.amount_paid - Decimal('150.00'))
+        return Decimal('0.00')
+
+    @property
+    def fine_balance_due(self) -> Decimal:
+        if not self.is_late or self.is_fine_waived or self.fine_paid:
+            return Decimal('0.00')
+        return max(Decimal('0.00'), self.late_fine_amount - self.fine_paid_amount)
+
+    @property
     def is_fine_due(self) -> bool:
-        """True if this payment incurred a late fine that hasn't been paid yet"""
-        return bool(self.is_late and self.late_fine_amount > Decimal('0.00') and not self.fine_paid)
+        """True if this payment incurred a late fine that hasn't been paid or waived yet"""
+        return bool(
+            self.is_late
+            and not self.is_fine_waived
+            and self.late_fine_amount > Decimal('0.00')
+            and self.fine_balance_due > Decimal('0.00')
+        )
 
     @property
     def total_due_target(self) -> Decimal:
-        """Standard contribution (Ksh. 150) plus unpaid fine if late"""
-        extra = self.late_fine_amount if self.is_fine_due else Decimal('0.00')
-        return Decimal('150.00') + extra
+        """Standard contribution (Ksh. 150) plus unpaid fine if late and not waived"""
+        return Decimal('150.00') + self.fine_balance_due
 
     @property
     def balance_due(self) -> Decimal:
         """Remaining unpaid contribution and unpaid fine balance for this gameweek"""
         unpaid_contrib = max(Decimal('0.00'), Decimal('150.00') - self.amount_paid)
-        unpaid_fine = self.late_fine_amount if self.is_fine_due else Decimal('0.00')
-        return unpaid_contrib + unpaid_fine
+        return unpaid_contrib + self.fine_balance_due
 
     @property
     def is_fully_cleared(self) -> bool:
-        """True if the member has paid the contribution in full and cleared any late fines"""
-        return self.amount_paid >= Decimal('150.00') and (not self.is_late or self.fine_paid)
+        """True if the member has paid the contribution in full and cleared any non-waived late fines"""
+        return self.amount_paid >= Decimal('150.00') and not self.is_fine_due
 
     @property
     def funding_breakdown(self) -> str:
@@ -215,15 +366,36 @@ class Payment(models.Model):
         parts = []
         for r in records:
             tx_type = "Prize" if r.transaction.transaction_type == 'PRIZE_ROLLOVER' else "Cash"
-            parts.append(f"Ksh. {r.amount:,.2f} ({tx_type})")
+            suffix = " Fine" if r.allocation_type in ('LATE_FINE', 'FINE') else ""
+            parts.append(f"Ksh. {r.amount:,.2f} ({tx_type}{suffix})")
         return " + ".join(parts)
 
     def save(self, *args, **kwargs):
-        # Auto-compute late status (waiver for GW1, GW2, GW19, GW38)
-        if self.gameweek and self.gameweek.number in WAIVED_FINE_GAMEWEEKS:
+        exemption = self.get_active_exemption()
+        gw_num = self.gameweek.number if self.gameweek else None
+        is_joined_pardon = bool(self.member and gw_num and gw_num < getattr(self.member, 'joined_gameweek', 1))
+
+        # Auto-compute late status while strictly preserving waivers & pardons
+        if gw_num in WAIVED_FINE_GAMEWEEKS or is_joined_pardon or (exemption and exemption.exemption_type == 'GW_PARDON'):
             self.is_late = False
             self.late_fine_amount = Decimal('0.00')
-            self.fine_paid = True
+            self.fine_waived = True
+            self.fine_paid = False
+            if not self.fine_waived_reason:
+                if is_joined_pardon:
+                    self.fine_waived_reason = f"Joined in GW {self.member.joined_gameweek} (Pardon)"
+                elif exemption and exemption.reason:
+                    self.fine_waived_reason = exemption.reason
+                elif gw_num in WAIVED_FINE_GAMEWEEKS:
+                    self.fine_waived_reason = f"GW {gw_num} League Fine Waiver"
+        elif self.fine_waived or (exemption and exemption.exemption_type == 'FINE_WAIVER'):
+            # Preserve explicit fine waiver and never reinstate fine amount!
+            self.fine_waived = True
+            self.is_late = self.check_is_late()
+            self.late_fine_amount = Decimal('0.00')
+            self.fine_paid = False
+            if exemption and exemption.reason and not self.fine_waived_reason:
+                self.fine_waived_reason = exemption.reason
         else:
             calculated_late = self.check_is_late()
             self.is_late = calculated_late
@@ -319,6 +491,35 @@ class PrizePayout(models.Model):
         return f"{self.member.manager_name} - Ksh. {self.amount} ({self.payout_method})"
 
 
+class MemberGameweekExemption(models.Model):
+    """
+    Explicit fine waiver or full gameweek pardon granted for a specific member and gameweek.
+    Preserved across all ledger recalculations and reconciliations so waived/pardoned fines
+    are never automatically reinstated.
+    """
+    EXEMPTION_TYPE_CHOICES = (
+        ('FINE_WAIVER', 'Late Fine Waiver'),
+        ('GW_PARDON', 'Full Gameweek Pardon'),
+    )
+    member = models.ForeignKey(Member, on_delete=models.CASCADE, related_name='exemptions')
+    gameweek = models.ForeignKey(Gameweek, on_delete=models.CASCADE, related_name='exemptions')
+    exemption_type = models.CharField(max_length=20, choices=EXEMPTION_TYPE_CHOICES, default='FINE_WAIVER')
+    reason = models.CharField(max_length=255, blank=True, default="")
+    granted_by = models.CharField(max_length=100, default='Treasurer')
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        unique_together = ('member', 'gameweek')
+        ordering = ['member__manager_name', 'gameweek__number']
+        verbose_name = "Member Gameweek Exemption"
+        verbose_name_plural = "Member Gameweek Exemptions"
+
+    def __str__(self):
+        return f"{self.member.manager_name} - GW {self.gameweek.number} ({self.get_exemption_type_display()})"
+
+
 class AuditLog(models.Model):
     """
     Log of treasury activities, syncs, reminders, and payment updates.
@@ -328,9 +529,13 @@ class AuditLog(models.Model):
         ('PAYMENT_UPDATED', 'Payment Updated'),
         ('PAYMENT_DELETED', 'Payment Deleted'),
         ('PRIZE_DISBURSED', 'Prize Disbursed via M-Pesa'),
+        ('PRIZE_PAYOUT_DELETED', 'Prize Payout Deleted'),
         ('REMINDER_GENERATED', 'Reminder Generated'),
         ('FPL_SYNC', 'FPL Sync Performed'),
         ('PAYOUT_CALCULATED', 'Payout Calculated'),
+        ('RECONCILIATION_RUN', 'Ledger Reconciliation Performed'),
+        ('FINE_WAIVED', 'Late Fine Waived'),
+        ('GW_PARDONED', 'Gameweek Pardoned'),
         ('TREASURY_UNLOCKED', 'Treasury Unlocked with Admin Password'),
     )
 

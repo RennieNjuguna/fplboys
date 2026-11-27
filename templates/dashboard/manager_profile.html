@@ -37,23 +37,42 @@
             </div>
         </div>
 
-    <!-- 4 KPI Badges (2x2 on Mobile) -->
-        <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5 sm:gap-4 mt-4 sm:mt-6 pt-4 sm:pt-6 border-t border-purple-900/40">
+    <!-- 5 KPI Badges (Responsive Grid) -->
+        <div class="grid grid-cols-2 sm:grid-cols-5 gap-2.5 sm:gap-3 mt-4 sm:mt-6 pt-4 sm:pt-6 border-t border-purple-900/40">
             <div class="p-2.5 sm:p-3 bg-gray-800/50 rounded-xl border border-gray-700/50">
                 <span class="text-[10px] sm:text-[11px] text-gray-400 uppercase font-bold">Total Points</span>
                 <div class="text-lg sm:text-xl font-bold text-white mt-0.5">{{ total_points }} pts</div>
+                <div class="text-[10px] text-gray-400 font-mono">Joined GW {{ member.joined_gameweek }}</div>
             </div>
             <div class="p-2.5 sm:p-3 bg-emerald-950/30 rounded-xl border border-emerald-800/40">
                 <span class="text-[10px] sm:text-[11px] text-emerald-400 uppercase font-bold">Total Prizes Won</span>
-                <div class="text-lg sm:text-xl font-bold text-emerald-300 mt-0.5">Ksh. {{ total_won|floatformat:0 }}</div>
+                <div class="text-lg sm:text-xl font-bold text-emerald-300 mt-0.5 font-mono">Ksh. {{ total_won|floatformat:-2|intcomma }}</div>
+                <div class="text-[10px] text-emerald-400/80">{{ graph_stats.top3_finishes }} podium finish{{ graph_stats.top3_finishes|pluralize:"es" }}</div>
             </div>
             <div class="p-2.5 sm:p-3 bg-gray-800/50 rounded-xl border border-gray-700/50">
-                <span class="text-[10px] sm:text-[11px] text-gray-400 uppercase font-bold">Paid</span>
-                <div class="text-lg sm:text-xl font-bold text-white mt-0.5">Ksh. {{ total_paid|floatformat:0 }}</div>
+                <span class="text-[10px] sm:text-[11px] text-gray-400 uppercase font-bold">Contrib Paid</span>
+                <div class="text-lg sm:text-xl font-bold text-white mt-0.5 font-mono">Ksh. {{ statement_summary.total_paid|floatformat:-2|intcomma }}</div>
+                <div class="text-[10px] font-mono {% if statement_summary.advance_credit > 0 %}text-cyan-300{% else %}text-gray-400{% endif %}">
+                    {% if statement_summary.advance_credit > 0 %}Advance Credit: Ksh. {{ statement_summary.advance_credit|floatformat:-2|intcomma }}{% else %}Total Cash Out: Ksh. {{ statement_summary.total_outflow|floatformat:-2|intcomma }}{% endif %}
+                </div>
             </div>
             <div class="p-2.5 sm:p-3 bg-amber-950/30 rounded-xl border border-amber-800/40">
-                <span class="text-[10px] sm:text-[11px] text-amber-400 uppercase font-bold">Fines Incurred</span>
-                <div class="text-lg sm:text-xl font-bold text-amber-300 mt-0.5">Ksh. {{ total_fines|floatformat:0 }}</div>
+                <span class="text-[10px] sm:text-[11px] text-amber-400 uppercase font-bold">Fines Applied</span>
+                <div class="text-lg sm:text-xl font-bold text-amber-300 mt-0.5 font-mono">Ksh. {{ statement_summary.total_fines|floatformat:-2|intcomma }}</div>
+                <div class="text-[10px] text-gray-300 font-mono">
+                    Pd: {{ statement_summary.total_fines_paid|floatformat:-2 }} • Unpd: {{ statement_summary.total_fines_unpaid|floatformat:-2 }}{% if statement_summary.total_fines_waived > 0 %} • Wvd: {{ statement_summary.total_fines_waived|floatformat:-2 }}{% endif %}
+                </div>
+            </div>
+            <div class="p-2.5 sm:p-3 col-span-2 sm:col-span-1 rounded-xl border {% if statement_summary.overdue_due > 0 %}bg-rose-950/40 border-rose-700/60{% else %}bg-emerald-950/20 border-emerald-800/40{% endif %}">
+                <span class="text-[10px] sm:text-[11px] uppercase font-bold {% if statement_summary.overdue_due > 0 %}text-rose-300{% else %}text-emerald-400{% endif %}">Total Overdue Due</span>
+                <div class="text-lg sm:text-xl font-black mt-0.5 font-mono {% if statement_summary.overdue_due > 0 %}text-rose-400{% else %}text-emerald-300{% endif %}">Ksh. {{ statement_summary.overdue_due|floatformat:-2|intcomma }}</div>
+                <div class="text-[10px] font-mono {% if statement_summary.overdue_due > 0 %}text-rose-300/90{% else %}text-emerald-400/80{% endif %}">
+                    {% if statement_summary.overdue_due > 0 %}
+                    Fees: {{ statement_summary.overdue_contrib|floatformat:-2 }} + Fines: {{ statement_summary.total_fines_unpaid|floatformat:-2 }}
+                    {% else %}
+                    In Good Standing ✓
+                    {% endif %}
+                </div>
             </div>
         </div>
     </div>
@@ -126,11 +145,11 @@
 
     </div>
 
-    <!-- 2 Columns: GW Scores & Financial History -->
-    <div class="grid grid-cols-1 lg:grid-cols-2 gap-5 sm:gap-6">
+    <!-- 2 Sections: GW Scores (5 cols) & Complete Financial Payment Statement (7 cols) -->
+    <div class="grid grid-cols-1 lg:grid-cols-12 gap-5 sm:gap-6">
         
         <!-- Column 1: Gameweek Results -->
-        <div class="bg-gray-900 border border-gray-800 rounded-2xl sm:rounded-3xl shadow-xl overflow-hidden">
+        <div class="lg:col-span-5 bg-gray-900 border border-gray-800 rounded-2xl sm:rounded-3xl shadow-xl overflow-hidden self-start">
             <div class="bg-gray-850 px-4 sm:px-6 py-3.5 sm:py-4 border-b border-gray-800 flex items-center justify-between">
                 <h2 class="text-xs sm:text-sm font-bold text-white flex items-center">
                     <i data-lucide="award" class="w-4 h-4 mr-2 text-fpl-green"></i> GW Performance History
@@ -183,27 +202,139 @@
             </div>
         </div>
 
-        <!-- Column 2: Payment History (M-Pesa Receipts & Gameweek Breakdown) -->
-        <div class="bg-gray-900 border border-gray-800 rounded-2xl sm:rounded-3xl shadow-xl overflow-hidden">
+        <!-- Column 2: Payment History (Unified GW-by-GW Financial Statement & M-Pesa Receipts) -->
+        <div class="lg:col-span-7 bg-gray-900 border border-gray-800 rounded-2xl sm:rounded-3xl shadow-xl overflow-hidden self-start">
             <div class="bg-gray-850 px-4 sm:px-6 py-3 sm:py-3.5 border-b border-gray-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-                <div class="flex items-center space-x-2">
-                    <i data-lucide="receipt" class="w-4 h-4 text-emerald-400"></i>
-                    <h2 class="text-xs sm:text-sm font-bold text-white">Payment Statement</h2>
+                <div>
+                    <div class="flex items-center space-x-2">
+                        <i data-lucide="receipt" class="w-4 h-4 text-emerald-400"></i>
+                        <h2 class="text-xs sm:text-sm font-bold text-white">Payment Statement</h2>
+                    </div>
+                    <p class="text-[10px] text-gray-400 mt-0.5">Matches the official Financial Ledger GW-for-GW</p>
                 </div>
 
                 <!-- View Mode Tabs -->
                 <div class="flex items-center bg-gray-950 p-0.5 rounded-xl border border-gray-800 self-start sm:self-auto">
-                    <button type="button" id="btn-stmt-receipts" onclick="toggleStatementView('receipts')" class="px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all bg-purple-900 text-fpl-green shadow-sm border border-purple-700/60">
-                        M-Pesa Receipts ({{ transactions.count }})
+                    <button type="button" id="btn-stmt-allocations" onclick="toggleStatementView('allocations')" class="px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all bg-purple-900 text-fpl-green shadow-sm border border-purple-700/60">
+                        GW Statement ({{ statement_cells|length }})
                     </button>
-                    <button type="button" id="btn-stmt-allocations" onclick="toggleStatementView('allocations')" class="px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all text-gray-400 hover:text-white">
-                        GW Breakdown ({{ payments.count }})
+                    <button type="button" id="btn-stmt-receipts" onclick="toggleStatementView('receipts')" class="px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all text-gray-400 hover:text-white">
+                        M-Pesa Receipts ({{ transactions.count }})
                     </button>
                 </div>
             </div>
 
-            <!-- VIEW A: Actual M-Pesa Receipts (Exact Payment Transactions) -->
-            <div id="statement-view-receipts" class="overflow-x-auto" style="-webkit-overflow-scrolling: touch;">
+            <!-- VIEW A: Complete Chronological GW-by-GW Payment Statement -->
+            <div id="statement-view-allocations" class="overflow-x-auto" style="-webkit-overflow-scrolling: touch;">
+                <table class="w-full text-left text-xs text-gray-300">
+                    <thead class="bg-gray-800/60 uppercase text-gray-400 font-bold border-b border-gray-800 text-[10px]">
+                        <tr>
+                            <th class="px-3 sm:px-4 py-3">GW</th>
+                            <th class="px-2 sm:px-3 py-3 text-right">Due</th>
+                            <th class="px-2 sm:px-3 py-3">Payments &amp; Dates (EAT)</th>
+                            <th class="px-2 sm:px-3 py-3">Fine / Waiver / Pardon</th>
+                            <th class="px-2 sm:px-3 py-3 text-right">Outstanding</th>
+                            <th class="px-3 sm:px-4 py-3 text-right">Running Bal</th>
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y divide-gray-800 text-xs">
+                        {% for cell in statement_cells %}
+                        <tr class="hover:bg-purple-950/20 {% if cell.overdue_total > 0 %}bg-rose-950/10{% elif cell.is_pardoned %}bg-purple-950/10{% endif %}">
+                            <td class="px-3 sm:px-4 py-2.5 font-mono font-bold text-white whitespace-nowrap">
+                                GW {{ cell.gw_number }}
+                                {% if not cell.gw_started %}
+                                <span class="block text-[9px] text-cyan-300 font-sans font-normal">Upcoming</span>
+                                {% elif cell.gw_start_eat %}
+                                <span class="block text-[9px] text-gray-500 font-sans font-normal">{{ cell.gw.start_time_eat|date:"d M, H:i" }}</span>
+                                {% endif %}
+                            </td>
+                            <td class="px-2 sm:px-3 py-2.5 text-right font-mono whitespace-nowrap">
+                                {% if cell.is_pardoned %}
+                                <span class="text-purple-300">0</span>
+                                {% else %}
+                                <span class="text-gray-200">{{ cell.base_charge|floatformat:-2 }}</span>
+                                {% if cell.fine_applied > 0 %}
+                                <span class="block text-[9px] text-amber-400">+{{ cell.fine_applied|floatformat:-2 }} fine</span>
+                                {% endif %}
+                                {% endif %}
+                            </td>
+                            <td class="px-2 sm:px-3 py-2.5">
+                                {% if cell.tx_events %}
+                                <div class="space-y-1">
+                                    {% for ev in cell.tx_events %}
+                                    <div class="text-[11px] leading-tight">
+                                        <span class="font-mono font-bold {% if ev.allocation_type == 'CONTRIBUTION' %}text-emerald-400{% else %}text-amber-300{% endif %}">Ksh. {{ ev.amount|floatformat:-2 }}</span>
+                                        <span class="text-[9px] text-gray-400">({% if ev.allocation_type == 'CONTRIBUTION' %}Fee{% else %}Fine{% endif %})</span>
+                                        <span class="font-mono text-[10px] text-cyan-300">{{ ev.mpesa_code }}</span>
+                                        <span class="block text-[9px] font-mono {% if ev.is_late_event and not cell.is_waived %}text-amber-400{% else %}text-gray-400{% endif %}">{{ ev.timestamp_eat }}</span>
+                                    </div>
+                                    {% endfor %}
+                                </div>
+                                {% elif cell.is_pardoned %}
+                                <span class="text-[10px] text-purple-300 font-medium">Excused</span>
+                                {% else %}
+                                <span class="text-[10px] text-gray-500 font-mono">— Unpaid —</span>
+                                {% endif %}
+                            </td>
+                            <td class="px-2 sm:px-3 py-2.5 text-[11px]">
+                                {% if cell.status == 'PARDON' %}
+                                <span class="px-1.5 py-0.5 rounded bg-purple-950 text-purple-300 border border-purple-800 text-[10px] font-bold">🛡️ Pardoned</span>
+                                <span class="block text-[9px] text-purple-300/80 mt-0.5">{{ cell.waiver_or_pardon_reason }}</span>
+                                {% elif cell.fine_status == 'WAIVED' %}
+                                <span class="px-1.5 py-0.5 rounded bg-purple-950 text-purple-300 border border-purple-800 text-[10px] font-bold">🎁 Fine Waived</span>
+                                <span class="block text-[9px] text-purple-300/80 mt-0.5">{{ cell.waiver_or_pardon_reason }}</span>
+                                {% elif cell.fine_status == 'PAID' %}
+                                <span class="px-1.5 py-0.5 rounded bg-amber-950/70 text-emerald-300 border border-emerald-700/70 text-[10px] font-bold">Late (+{{ cell.fine_paid_amount|floatformat:-2 }} Paid)</span>
+                                <span class="block text-[9px] text-gray-400 mt-0.5">{{ cell.fine_reason }}</span>
+                                {% elif cell.fine_status == 'UNPAID' %}
+                                <span class="px-1.5 py-0.5 rounded bg-rose-950 text-rose-300 border border-rose-800 text-[10px] font-bold">Fine Due (+{{ cell.fine_unpaid_amount|floatformat:-2 }})</span>
+                                <span class="block text-[9px] text-rose-300/80 mt-0.5">{{ cell.fine_reason }}</span>
+                                {% elif cell.status == 'PARTIAL' %}
+                                <span class="px-1.5 py-0.5 rounded bg-amber-950 text-amber-300 border border-amber-800 text-[10px] font-bold">Partial</span>
+                                {% elif cell.status == 'PAID' %}
+                                <span class="px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-400 border border-emerald-800 text-[10px] font-bold">{% if cell.is_advance %}✓ Advance{% else %}✓ On Time{% endif %}</span>
+                                {% else %}
+                                <span class="text-gray-500 text-[10px]">Pending</span>
+                                {% endif %}
+                            </td>
+                            <td class="px-2 sm:px-3 py-2.5 text-right font-mono font-bold whitespace-nowrap">
+                                {% if cell.overdue_total > 0 %}
+                                <span class="text-rose-400">Ksh. {{ cell.overdue_total|floatformat:-2 }}</span>
+                                {% elif cell.gw_started %}
+                                <span class="text-emerald-500">0</span>
+                                {% else %}
+                                <span class="text-gray-500 text-[10px]">Bal: {{ cell.contrib_remaining|floatformat:-2 }}</span>
+                                {% endif %}
+                            </td>
+                            <td class="px-3 sm:px-4 py-2.5 text-right font-mono font-bold whitespace-nowrap {% if cell.running_balance > 0 %}text-cyan-300{% elif cell.running_balance < 0 %}text-rose-400{% else %}text-emerald-400{% endif %}">
+                                {% if cell.running_balance > 0 %}+{% endif %}{{ cell.running_balance|floatformat:-2|intcomma }}
+                            </td>
+                        </tr>
+                        {% empty %}
+                        <tr>
+                            <td colspan="6" class="text-center py-6 text-gray-500 font-sans text-xs">No statement entries available yet.</td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                    <tfoot class="bg-gray-850 border-t-2 border-purple-700/70 font-mono text-xs">
+                        <tr>
+                            <td class="px-3 sm:px-4 py-3 font-sans font-black text-fpl-green uppercase">Statement Totals</td>
+                            <td class="px-2 sm:px-3 py-3 text-right font-bold text-white whitespace-nowrap">{{ statement_summary.total_charged_to_date|floatformat:-2|intcomma }}</td>
+                            <td class="px-2 sm:px-3 py-3 text-emerald-400 font-bold whitespace-nowrap">Paid: {{ statement_summary.total_paid|floatformat:-2|intcomma }}{% if statement_summary.advance_credit > 0 %} <span class="text-cyan-300">(Adv {{ statement_summary.advance_credit|floatformat:-2 }})</span>{% endif %}</td>
+                            <td class="px-2 sm:px-3 py-3 text-[11px] whitespace-nowrap">Fines: {{ statement_summary.total_fines|floatformat:-2 }} (Pd {{ statement_summary.total_fines_paid|floatformat:-2 }})</td>
+                            <td class="px-2 sm:px-3 py-3 text-right font-black whitespace-nowrap {% if statement_summary.overdue_due > 0 %}text-rose-400{% else %}text-emerald-400{% endif %}">
+                                Due: {{ statement_summary.overdue_due|floatformat:-2|intcomma }}
+                            </td>
+                            <td class="px-3 sm:px-4 py-3 text-right font-black whitespace-nowrap {% if statement_summary.net_position > 0 %}text-cyan-300{% elif statement_summary.net_position < 0 %}text-rose-400{% else %}text-emerald-400{% endif %}">
+                                {% if statement_summary.net_position > 0 %}+{% endif %}{{ statement_summary.net_position|floatformat:-2|intcomma }}
+                            </td>
+                        </tr>
+                    </tfoot>
+                </table>
+            </div>
+
+            <!-- VIEW B: Actual M-Pesa Receipts (Exact Payment Transactions) -->
+            <div id="statement-view-receipts" class="overflow-x-auto hidden" style="-webkit-overflow-scrolling: touch;">
                 <table class="w-full text-left text-xs text-gray-300">
                     <thead class="bg-gray-800/60 uppercase text-gray-400 font-bold border-b border-gray-800 text-[10px] sm:text-xs">
                         <tr>
@@ -211,14 +342,14 @@
                             <th class="px-2 sm:px-4 py-3">M-Pesa Ref</th>
                             <th class="px-2 sm:px-4 py-3">Gameweek Allocation</th>
                             <th class="px-2 sm:px-3 py-3 text-center">Status</th>
-                            <th class="px-3 sm:px-4 py-3 text-right">Date</th>
+                            <th class="px-3 sm:px-4 py-3 text-right">Date (EAT)</th>
                         </tr>
                     </thead>
                     <tbody class="divide-y divide-gray-800 font-sans text-xs">
                         {% for tx in transactions %}
                         <tr class="hover:bg-purple-950/20">
                             <td class="px-3 sm:px-4 py-3 font-mono font-bold text-emerald-400 text-xs sm:text-sm">
-                                Ksh. {{ tx.amount|floatformat:0 }}
+                                Ksh. {{ tx.amount|floatformat:-2|intcomma }}
                             </td>
                             <td class="px-2 sm:px-4 py-3">
                                 <span class="font-mono text-white font-semibold block text-[11px] sm:text-xs">{{ tx.mpesa_code|default:"-" }}</span>
@@ -232,9 +363,9 @@
                                 </span>
                             </td>
                             <td class="px-2 sm:px-3 py-3 text-center">
-                                {% if tx.is_late %}
+                                {% if tx.fines_settled > 0 or tx.is_late %}
                                 <span class="bg-amber-950 text-amber-400 border border-amber-800 px-1.5 py-0.5 rounded text-[9px] sm:text-[10px] font-bold whitespace-nowrap">
-                                    Late (+{{ tx.total_fines|floatformat:0 }})
+                                    Late ({% if tx.fines_settled > 0 %}+{{ tx.fines_settled|floatformat:-2 }} paid{% else %}{{ tx.fines_triggered|floatformat:-2 }} due{% endif %})
                                 </span>
                                 {% else %}
                                 <span class="bg-emerald-950 text-emerald-400 border border-emerald-800 px-1.5 py-0.5 rounded text-[9px] sm:text-[10px] font-bold whitespace-nowrap">
@@ -243,52 +374,12 @@
                                 {% endif %}
                             </td>
                             <td class="px-3 sm:px-4 py-3 text-right font-mono text-gray-400 text-[10px] sm:text-[11px] whitespace-nowrap">
-                                {{ tx.timestamp_received|date:"d M H:i" }}
+                                {{ tx.timestamp_received|date:"d M Y, H:i" }}
                             </td>
                         </tr>
                         {% empty %}
                         <tr>
                             <td colspan="5" class="text-center py-6 text-gray-500 font-sans text-xs">No M-Pesa receipts logged yet.</td>
-                        </tr>
-                        {% endfor %}
-                    </tbody>
-                </table>
-            </div>
-
-            <!-- VIEW B: Gameweek Breakdown (Per-GW Allocations) -->
-            <div id="statement-view-allocations" class="overflow-x-auto hidden" style="-webkit-overflow-scrolling: touch;">
-                <table class="w-full text-left text-xs sm:text-sm text-gray-300">
-                    <thead class="bg-gray-800/60 uppercase text-gray-400 font-bold border-b border-gray-800 text-[10px] sm:text-xs">
-                        <tr>
-                            <th class="px-3 sm:px-4 py-3">GW</th>
-                            <th class="px-3 sm:px-4 py-3">Amount</th>
-                            <th class="px-2 sm:px-4 py-3">Status</th>
-                            <th class="px-2 sm:px-4 py-3">Ref</th>
-                            <th class="px-3 sm:px-4 py-3 text-right">Date</th>
-                        </tr>
-                    </thead>
-                    <tbody class="divide-y divide-gray-800 font-mono text-xs sm:text-sm">
-                        {% for p in payments %}
-                        <tr class="hover:bg-purple-950/20">
-                            <td class="px-3 sm:px-4 py-3 font-bold text-white">GW {{ p.gameweek.number }}</td>
-                            <td class="px-3 sm:px-4 py-3 font-bold text-emerald-400">Ksh. {{ p.amount_paid|floatformat:0 }}</td>
-                            <td class="px-2 sm:px-4 py-3 font-sans">
-                                {% if p.is_late %}
-                                <span class="bg-amber-950 text-amber-400 border border-amber-800 px-1.5 py-0.5 rounded text-[10px] font-bold">
-                                    Late (+50)
-                                </span>
-                                {% else %}
-                                <span class="bg-emerald-950 text-emerald-400 border border-emerald-800 px-1.5 py-0.5 rounded text-[10px] font-bold">
-                                    On Time
-                                </span>
-                                {% endif %}
-                            </td>
-                            <td class="px-2 sm:px-4 py-3 text-gray-300">{{ p.mpesa_code|default:"-" }}</td>
-                            <td class="px-3 sm:px-4 py-3 text-right text-gray-400 text-[11px]">{{ p.timestamp_received|date:"d M H:i" }}</td>
-                        </tr>
-                        {% empty %}
-                        <tr>
-                            <td colspan="5" class="text-center py-6 text-gray-500 font-sans text-xs">No allocations logged yet.</td>
                         </tr>
                         {% endfor %}
                     </tbody>

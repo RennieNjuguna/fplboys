@@ -28,7 +28,7 @@
                 <i data-lucide="award" class="w-4 h-4 text-amber-400"></i>
                 <span>Member Net Profit / Loss Leaderboard</span>
             </h2>
-            <span class="text-xs text-gray-400">Formula: Prizes Won - (Contributions + Fines Paid)</span>
+            <span class="text-xs text-gray-400">Formula: Prizes Won - (Contributions Paid + Fines Incurred)</span>
         </div>
 
         <div class="overflow-x-auto">
@@ -38,7 +38,7 @@
                         <th class="px-6 py-4 text-center w-16">Rank</th>
                         <th class="px-6 py-4">Manager & Team</th>
                         <th class="px-6 py-4 text-center">Top 3 Finishes</th>
-                        <th class="px-6 py-4 text-center">Total Paid (Dues + Fines)</th>
+                        <th class="px-6 py-4 text-center">Contributions Paid &amp; Fines</th>
                         <th class="px-6 py-4 text-center">Total Prizes Won</th>
                         <th class="px-6 py-4 text-center font-black">Net Profit / Loss</th>
                         <th class="px-6 py-4 text-right">Total Points</th>
@@ -76,7 +76,9 @@
                         <td class="px-6 py-4 text-center font-mono text-gray-300">
                             Ksh. {{ item.total_paid|floatformat:2 }}
                             {% if item.total_fines > 0 %}
-                            <span class="text-[10px] text-amber-400 block">(incl. Ksh. {{ item.total_fines|floatformat:0 }} late fines)</span>
+                            <span class="text-[10px] text-amber-400 block">
+                                + Ksh. {{ item.total_fines|floatformat:-2 }} fines (Paid {{ item.total_fines_paid|floatformat:-2 }} / Due {{ item.total_fines_unpaid|floatformat:-2 }})
+                            </span>
                             {% endif %}
                         </td>
                         <td class="px-6 py-4 text-center font-mono font-bold text-emerald-400">

@@ -1,173 +1,34 @@
 from decimal import Decimal
 from django.utils import timezone
-from league.models import Member, Gameweek, GameweekResult
-from treasury.models import Payment, WAIVED_FINE_GAMEWEEKS
+from league.models import Gameweek
+from treasury.models import WAIVED_FINE_GAMEWEEKS
+from treasury.services.reconciliation import compute_league_ledger
+
+
+def _fmt_num(val: Decimal) -> str:
+    val = Decimal(str(val or '0.00')).quantize(Decimal('0.01'))
+    if val == val.to_integral_value():
+        return f"{int(val):,}"
+    return f"{val:,.2f}"
 
 
 def build_financial_ledger_matrix(max_gws=38):
     """
     Builds an Excel-style 2D matrix of Members (rows) x Gameweeks (columns).
-    Provides color status, amounts, late flags, prizes, row totals, and column totals.
+    Delegated to treasury.services.reconciliation.compute_league_ledger() as the
+    single canonical source of truth.
     """
-    members = list(Member.objects.filter(is_active=True).order_by('manager_name'))
-    gameweeks = list(Gameweek.objects.all().order_by('number')[:max_gws])
-
-    # Pre-fetch all payments and results to avoid N+1 queries
-    all_payments = {(p.member_id, p.gameweek_id): p for p in Payment.objects.filter(verified=True)}
-    all_results = {(r.member_id, r.gameweek_id): r for r in GameweekResult.objects.all()}
-
-    now = timezone.now()
-
-    rows = []
-    col_totals = {
-        gw.id: {
-            'gw': gw,
-            'total_collected': Decimal('0.00'),
-            'total_fines': Decimal('0.00'),
-            'total_due': Decimal('0.00'),
-            'total_prizes': Decimal('0.00'),
-            'paid_count': 0,
-            'late_count': 0,
-            'unpaid_count': 0,
-            'expected_count': sum(1 for m in members if getattr(m, 'joined_gameweek', 1) <= gw.number),
-        }
-        for gw in gameweeks
-    }
-
-    for member in members:
-        row_cells = []
-        row_total_paid = Decimal('0.00')
-        row_total_fines = Decimal('0.00')
-        row_total_prizes = Decimal('0.00')
-        row_unpaid_count = 0
-        row_late_count = 0
-
-        for gw in gameweeks:
-            payment = all_payments.get((member.id, gw.id))
-            gw_res = all_results.get((member.id, gw.id))
-
-            is_pardon = (gw.number < getattr(member, 'joined_gameweek', 1))
-            is_due = not is_pardon and ((gw.status in ['finished', 'active']) or (gw.deadline_time and now > gw.deadline_time))
-            prize_won = Decimal(str(gw_res.gw_prize_won)) if gw_res else Decimal('0.00')
-            net_points = gw_res.net_points if gw_res else 0
-
-            gw_waived = gw.number in WAIVED_FINE_GAMEWEEKS
-            standard_due = Decimal('150.00')
-            if is_pardon:
-                amount_paid = Decimal('0.00')
-                late_fine = Decimal('0.00')
-                balance_due = Decimal('0.00')
-                status = 'PARDON'
-            elif payment:
-                amount_paid = payment.amount_paid
-                is_late_payment = payment.is_late and not gw_waived
-                late_fine = payment.late_fine_amount if is_late_payment else Decimal('0.00')
-                if is_late_payment and late_fine == Decimal('0.00'):
-                    late_fine = Decimal('50.00')
-
-                unpaid_contrib = max(Decimal('0.00'), standard_due - amount_paid)
-                unpaid_fine = late_fine if (is_late_payment and not payment.fine_paid) else Decimal('0.00')
-                balance_due = unpaid_contrib + unpaid_fine
-                
-                if amount_paid >= standard_due:
-                    if is_late_payment:
-                        if payment.fine_paid:
-                            status = 'PAID_LATE_CLEARED'
-                        else:
-                            status = 'LATE'
-                        row_late_count += 1
-                        col_totals[gw.id]['late_count'] += 1
-                        col_totals[gw.id]['paid_count'] += 1
-                    else:
-                        status = 'PAID'
-                        col_totals[gw.id]['paid_count'] += 1
-                else:
-                    status = 'PARTIAL'
-                    if is_late_payment:
-                        row_late_count += 1
-                        col_totals[gw.id]['late_count'] += 1
-
-                row_total_paid += amount_paid
-                row_total_fines += late_fine
-                col_totals[gw.id]['total_collected'] += amount_paid
-                col_totals[gw.id]['total_fines'] += late_fine
-            else:
-                amount_paid = Decimal('0.00')
-                late_fine = Decimal('0.00') if gw_waived else (Decimal('50.00') if is_due else Decimal('0.00'))
-                total_target = standard_due + late_fine
-                balance_due = total_target if is_due else Decimal('0.00')
-                if is_due:
-                    status = 'UNPAID'
-                    row_unpaid_count += 1
-                    col_totals[gw.id]['unpaid_count'] += 1
-                    row_total_fines += late_fine
-                    col_totals[gw.id]['total_fines'] += late_fine
-                else:
-                    status = 'UPCOMING'
-
-            col_totals[gw.id]['total_due'] += balance_due
-            row_total_prizes += prize_won
-            col_totals[gw.id]['total_prizes'] += prize_won
-
-            cell = {
-                'gw_number': gw.number,
-                'gw_id': gw.id,
-                'status': status,  # 'PAID', 'PAID_LATE_CLEARED', 'PARTIAL', 'LATE', 'UNPAID', 'UPCOMING'
-                'payment': payment,
-                'gw_result': gw_res,
-                'amount_paid': amount_paid,
-                'balance_due': balance_due,
-                'late_fine': late_fine,
-                'fine_paid': payment.fine_paid if payment else False,
-                'prize_won': prize_won,
-                'net_points': net_points,
-                'is_late': payment.is_late if payment else False,
-                'mpesa_code': payment.mpesa_code if payment else None,
-                'timestamp': payment.timestamp_received if payment else None,
-                'is_due': is_due,
-                'is_waived': gw.number in WAIVED_FINE_GAMEWEEKS,
-                'funding_breakdown': payment.funding_breakdown if payment else None,
-            }
-            row_cells.append(cell)
-
-        net_pl = row_total_prizes - row_total_paid - row_total_fines
-
-        rows.append({
-            'member': member,
-            'cells': row_cells,
-            'total_paid': row_total_paid,
-            'total_fines': row_total_fines,
-            'total_due': sum(c['balance_due'] for c in row_cells),
-            'total_prizes': row_total_prizes,
-            'net_pl': net_pl,
-            'unpaid_count': row_unpaid_count,
-            'late_count': row_late_count,
-        })
-
-    column_summaries = [col_totals[gw.id] for gw in gameweeks]
-    grand_total_collected = sum(c['total_collected'] for c in column_summaries)
-    grand_total_fines = sum(c['total_fines'] for c in column_summaries)
-    grand_total_due = sum(c['total_due'] for c in column_summaries)
-    grand_total_prizes = sum(c['total_prizes'] for c in column_summaries)
-
-    return {
-        'members': members,
-        'gameweeks': gameweeks,
-        'rows': rows,
-        'column_summaries': column_summaries,
-        'grand_total_collected': grand_total_collected,
-        'grand_total_fines': grand_total_fines,
-        'grand_total_due': grand_total_due,
-        'grand_total_prizes': grand_total_prizes,
-    }
+    return compute_league_ledger(max_gws=max_gws)
 
 
 def get_active_gw_flagged_summary(target_gw_num=None, target_gw_number=None) -> dict:
     """
-    Computes real-time data for the Active Gameweek Radar on the Financial Ledger:
-    1. Flagged Defaulters: Members who owe money for any GW that has officially STARTED (first match kicked off).
-    2. Pending Contributions: Members who haven't yet paid for the current target GW (countdown until first match kickoff).
-    3. Cleared & Paid: Members whose current target GW is 100% cleared (standard fee + fine if late).
+    Computes real-time data for the Active Gameweek Radar on the Financial Ledger
+    using the canonical compute_league_ledger() engine:
+    1. Flagged Defaulters: Members who owe contributions or unpaid fines for any GW
+       whose official kickoff (start_time) has passed.
+    2. Pending Contributions: Members not yet 100% cleared for the target GW.
+    3. Cleared & Paid: Members whose target GW is 100% cleared (contribution + fine if late).
     """
     now = timezone.now()
     all_gws = list(Gameweek.objects.all().order_by('number'))
@@ -237,82 +98,63 @@ def get_active_gw_flagged_summary(target_gw_num=None, target_gw_number=None) -> 
     else:
         gw_state = 'upcoming'
 
-    members = list(Member.objects.filter(is_active=True).order_by('manager_name'))
+    ledger = compute_league_ledger(max_gws=max(38, len(all_gws)), as_of=now)
 
     # =========================================================================
-    # 1. FLAGGED DEFAULTERS (Across all past/finished/active GWs where first match has started)
+    # 1. FLAGGED DEFAULTERS (Across all started GWs)
     # =========================================================================
-    past_gws = [
-        gw for gw in all_gws
-        if (gw.is_past_start or gw.status in ['active', 'finalizing', 'finished']) and gw.number != target_gw.number
-    ]
-
-    # If target_gw has itself started, include it in defaulters evaluation
-    if is_past_start and target_gw not in past_gws:
-        past_gws.append(target_gw)
-        past_gws.sort(key=lambda g: g.number)
-
     flagged_defaulters = []
     total_defaulters_amount = Decimal('0.00')
 
-    for member in members:
-        joined_gw = getattr(member, 'joined_gameweek', 1)
+    for row in ledger['rows']:
+        member = row['member']
         member_defaults = []
         member_fee_unpaid = Decimal('0.00')
         member_fines_sum = Decimal('0.00')
 
-        for gw in past_gws:
-            if gw.number < joined_gw:
-                continue  # Pardoned
+        for cell in row['cells']:
+            if cell['is_pardoned'] or not cell['gw_started']:
+                continue
 
-            payment = Payment.objects.filter(member=member, gameweek=gw, verified=True).first()
-            paid = payment.amount_paid if payment else Decimal('0.00')
-            gw_waived = gw.number in WAIVED_FINE_GAMEWEEKS
-            standard_fee = Decimal('150.00')
+            is_active_target = (cell['gw_id'] == target_gw.id)
+            fee_bal = cell['overdue_contrib']
+            fine_unpaid = cell['fine_unpaid_amount']
 
-            is_late_gw = bool(payment and payment.is_late and not gw_waived)
-            fine_unpaid = bool(is_late_gw and not payment.fine_paid)
-            is_active_target = (gw.number == target_gw.number)
-
-            if paid < standard_fee:
-                fine = Decimal('50.00') if not gw_waived else Decimal('0.00')
-                fee_bal = standard_fee - paid
-                total_due_gw = fee_bal + fine
+            if fee_bal > Decimal('0.00'):
                 member_fee_unpaid += fee_bal
-                member_fines_sum += fine
+                member_fines_sum += fine_unpaid
                 member_defaults.append({
-                    'gw_number': gw.number,
-                    'amount_paid': paid,
+                    'gw_number': cell['gw_number'],
+                    'amount_paid': cell['amount_paid'],
                     'balance_due': fee_bal,
-                    'late_fine': fine,
-                    'is_waived': gw_waived,
+                    'late_fine': fine_unpaid,
+                    'is_waived': cell['is_waived'],
                     'is_late_payment': False,
-                    'is_fine_paid': False,
-                    'total_due': total_due_gw
+                    'is_fine_paid': (cell['fine_status'] == 'PAID'),
+                    'total_due': fee_bal + fine_unpaid,
                 })
-            elif fine_unpaid:
-                fine = payment.late_fine_amount or Decimal('50.00')
-                member_fines_sum += fine
+            elif fine_unpaid > Decimal('0.00'):
+                member_fines_sum += fine_unpaid
                 member_defaults.append({
-                    'gw_number': gw.number,
-                    'amount_paid': paid,
+                    'gw_number': cell['gw_number'],
+                    'amount_paid': cell['amount_paid'],
                     'balance_due': Decimal('0.00'),
-                    'late_fine': fine,
-                    'is_waived': False,
+                    'late_fine': fine_unpaid,
+                    'is_waived': cell['is_waived'],
                     'is_late_payment': True,
                     'is_fine_paid': False,
-                    'total_due': fine
+                    'total_due': fine_unpaid,
                 })
-            elif is_late_gw and is_active_target:
+            elif cell['is_late'] and is_active_target:
                 member_defaults.append({
-                    'gw_number': gw.number,
-                    'amount_paid': paid,
+                    'gw_number': cell['gw_number'],
+                    'amount_paid': cell['amount_paid'],
                     'balance_due': Decimal('0.00'),
-                    'late_fine': Decimal('50.00'),
-                    'is_waived': False,
+                    'late_fine': cell['fine_applied'],
+                    'is_waived': cell['is_waived'],
                     'is_late_payment': True,
                     'is_fine_paid': True,
-                    'total_due': Decimal('0.00')
+                    'total_due': Decimal('0.00'),
                 })
 
         if member_defaults:
@@ -324,21 +166,21 @@ def get_active_gw_flagged_summary(target_gw_num=None, target_gw_number=None) -> 
                     if d.get('is_fine_paid'):
                         gw_summary_parts.append(f"GW {d['gw_number']} (Late Payment - Fine Paid)")
                     else:
-                        gw_summary_parts.append(f"GW {d['gw_number']} (Late Payment - Ksh. {d['total_due']:,.0f} Fine Due)")
+                        gw_summary_parts.append(f"GW {d['gw_number']} (Late Payment - Ksh. {_fmt_num(d['total_due'])} Fine Due)")
                 elif d['amount_paid'] > Decimal('0.00'):
                     if d['is_waived']:
-                        gw_summary_parts.append(f"GW {d['gw_number']} (Bal Ksh. {d['balance_due']:,.0f} (Waived Fine))")
+                        gw_summary_parts.append(f"GW {d['gw_number']} (Bal Ksh. {_fmt_num(d['balance_due'])} (Waived Fine))")
                     elif d['late_fine'] > Decimal('0.00'):
-                        gw_summary_parts.append(f"GW {d['gw_number']} (Bal Ksh. {d['balance_due']:,.0f} + {d['late_fine']:,.0f} Fine)")
+                        gw_summary_parts.append(f"GW {d['gw_number']} (Bal Ksh. {_fmt_num(d['balance_due'])} + {_fmt_num(d['late_fine'])} Fine)")
                     else:
-                        gw_summary_parts.append(f"GW {d['gw_number']} (Bal Ksh. {d['balance_due']:,.0f})")
+                        gw_summary_parts.append(f"GW {d['gw_number']} (Bal Ksh. {_fmt_num(d['balance_due'])})")
                 else:
                     if d['is_waived']:
-                        gw_summary_parts.append(f"GW {d['gw_number']} (Ksh. {d['balance_due']:,.0f} (Waived Fine))")
+                        gw_summary_parts.append(f"GW {d['gw_number']} (Ksh. {_fmt_num(d['balance_due'])} (Waived Fine))")
                     elif d['late_fine'] > Decimal('0.00'):
-                        gw_summary_parts.append(f"GW {d['gw_number']} (Ksh. {d['balance_due']:,.0f} + {d['late_fine']:,.0f} Fine)")
+                        gw_summary_parts.append(f"GW {d['gw_number']} (Ksh. {_fmt_num(d['balance_due'])} + {_fmt_num(d['late_fine'])} Fine)")
                     else:
-                        gw_summary_parts.append(f"GW {d['gw_number']} (Ksh. {d['balance_due']:,.0f})")
+                        gw_summary_parts.append(f"GW {d['gw_number']} (Ksh. {_fmt_num(d['balance_due'])})")
 
             total_member_due = member_fee_unpaid + member_fines_sum
             total_defaulters_amount += total_member_due
@@ -357,6 +199,8 @@ def get_active_gw_flagged_summary(target_gw_num=None, target_gw_number=None) -> 
                 'phone_number': member.phone_number,
             })
 
+    flagged_defaulters.sort(key=lambda x: (-x['total_due'], x['member'].manager_name))
+
     # =========================================================================
     # 2. CURRENT ACTIVE / UPCOMING GAMEWEEK: PENDING & CLEARED
     # =========================================================================
@@ -365,45 +209,66 @@ def get_active_gw_flagged_summary(target_gw_num=None, target_gw_number=None) -> 
     current_gw_pardoned = []
     total_collected_gw = Decimal('0.00')
 
-    for member in members:
-        joined_gw = getattr(member, 'joined_gameweek', 1)
-        if target_gw.number < joined_gw:
+    for row in ledger['rows']:
+        member = row['member']
+        cell = next((c for c in row['cells'] if c['gw_id'] == target_gw.id), None)
+        if not cell:
+            continue
+
+        if cell['is_pardoned']:
             current_gw_pardoned.append({
                 'member': member,
                 'status': 'PARDON',
-                'reason': f"Joined in GW {member.joined_gameweek}",
+                'reason': cell['waiver_or_pardon_reason'] or f"Joined in GW {getattr(member, 'joined_gameweek', 1)}",
             })
             continue
 
-        payment = Payment.objects.filter(member=member, gameweek=target_gw, verified=True).first()
-        paid = payment.amount_paid if payment else Decimal('0.00')
+        payment = cell['payment']
+        paid = cell['amount_paid']
         total_collected_gw += paid
+        base_charge = cell['base_charge']
+        fine_unpaid = cell['fine_unpaid_amount']
 
-        standard_fee = Decimal('150.00')
-        is_target_late = bool(payment and payment.is_late and not is_waived)
-        fine_unpaid = bool(is_target_late and not payment.fine_paid)
+        if paid >= base_charge and fine_unpaid == Decimal('0.00'):
+            mpesa_str = (payment.mpesa_code or '') if payment else ''
+            tx_type = (payment.transaction.transaction_type if (payment and payment.transaction) else '')
+            is_advance = (
+                'Carryover' in mpesa_str
+                or 'PRIZE' in mpesa_str
+                or tx_type == 'PRIZE_ROLLOVER'
+                or bool(cell['timestamp'] and target_gw.deadline_time and cell['timestamp'] < target_gw.deadline_time and len(cell['tx_events']) > 0 and any(e['transaction_type'] == 'PRIZE_ROLLOVER' for e in cell['tx_events']))
+            )
+            if is_advance and not cell['is_late']:
+                # Check if paid purely before target_gw deadline via rollover/carryover
+                if 'Carryover' in mpesa_str or 'PRIZE' in mpesa_str or tx_type == 'PRIZE_ROLLOVER':
+                    status_lbl = 'Paid (Advance)'
+                else:
+                    status_lbl = 'Paid (On Time)'
+            elif cell['is_late']:
+                status_lbl = f"Paid (Late + {_fmt_num(cell['fine_applied'])} Fine)"
+            elif cell['fine_status'] == 'WAIVED':
+                status_lbl = 'Paid (Fine Waived)'
+            else:
+                status_lbl = 'Paid (On Time)'
 
-        if paid >= standard_fee and not fine_unpaid:
-            is_advance = 'Carryover' in (payment.mpesa_code or '') or 'PRIZE' in (payment.mpesa_code or '')
-            status_lbl = 'Paid (Advance)' if is_advance else ('Paid (Late + 50 Fine)' if is_target_late else 'Paid (On Time)')
             current_gw_cleared.append({
                 'member': member,
                 'amount_paid': paid,
                 'payment': payment,
-                'is_advance': is_advance,
-                'is_late': is_target_late,
-                'mpesa_code': payment.mpesa_code if payment else None,
-                'timestamp': payment.timestamp_received if payment else None,
+                'is_advance': 'Advance' in status_lbl,
+                'is_late': cell['is_late'],
+                'is_waived': cell['is_waived'],
+                'mpesa_code': cell['mpesa_code'],
+                'timestamp': cell['timestamp'],
                 'status_label': status_lbl,
             })
-        elif paid >= standard_fee and fine_unpaid:
-            fine = payment.late_fine_amount or Decimal('50.00')
+        elif paid >= base_charge and fine_unpaid > Decimal('0.00'):
             current_gw_pending.append({
                 'member': member,
                 'amount_paid': paid,
-                'balance_due': fine,
-                'potential_fine': fine,
-                'total_due': fine,
+                'balance_due': fine_unpaid,
+                'potential_fine': fine_unpaid,
+                'total_due': fine_unpaid,
                 'is_partial': False,
                 'is_fine_only': True,
                 'reason': 'Late Payment',
@@ -411,13 +276,14 @@ def get_active_gw_flagged_summary(target_gw_num=None, target_gw_number=None) -> 
                 'payment': payment,
             })
         elif paid > Decimal('0.00'):
-            bal = standard_fee - paid
+            bal = cell['contrib_remaining']
+            pot_fine = fine_unpaid
             current_gw_pending.append({
                 'member': member,
                 'amount_paid': paid,
                 'balance_due': bal,
-                'potential_fine': Decimal('50.00') if (is_past_start and not is_waived) else Decimal('0.00'),
-                'total_due': bal,
+                'potential_fine': pot_fine,
+                'total_due': bal + pot_fine,
                 'is_partial': True,
                 'is_fine_only': False,
                 'reason': 'Partial Contribution',
@@ -425,14 +291,14 @@ def get_active_gw_flagged_summary(target_gw_num=None, target_gw_number=None) -> 
                 'payment': payment,
             })
         else:
-            bal = standard_fee
-            fine = Decimal('50.00') if (is_past_start and not is_waived) else Decimal('0.00')
+            bal = base_charge
+            pot_fine = fine_unpaid
             current_gw_pending.append({
                 'member': member,
                 'amount_paid': Decimal('0.00'),
                 'balance_due': bal,
-                'potential_fine': fine,
-                'total_due': bal + fine,
+                'potential_fine': pot_fine,
+                'total_due': bal + pot_fine,
                 'is_partial': False,
                 'is_fine_only': False,
                 'reason': 'Pending Contribution',
@@ -440,7 +306,7 @@ def get_active_gw_flagged_summary(target_gw_num=None, target_gw_number=None) -> 
                 'payment': None,
             })
 
-    total_expected = len(members) - len(current_gw_pardoned)
+    total_expected = len(ledger['rows']) - len(current_gw_pardoned)
     cleared_count = len(current_gw_cleared)
     compliance_percent = int((cleared_count / total_expected * 100)) if total_expected > 0 else 100
 
@@ -467,4 +333,3 @@ def get_active_gw_flagged_summary(target_gw_num=None, target_gw_number=None) -> 
         'compliance_percent': compliance_percent,
         'total_collected_gw': total_collected_gw,
     }
-

@@ -3,18 +3,34 @@ import urllib.parse
 from django.shortcuts import render, redirect, get_object_or_404
 from django.http import JsonResponse
 from django.contrib import messages
+from django.db import transaction as db_transaction
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 import pytz
 
 from league.models import Member, Gameweek, GameweekResult
 from league.services.fpl_client import FPLSyncService
-from treasury.models import Payment, AuditLog, TreasuryConfig, PrizePayout, PaymentTransaction, WAIVED_FINE_GAMEWEEKS
+from treasury.models import (
+    Payment,
+    AuditLog,
+    TreasuryConfig,
+    PrizePayout,
+    PaymentTransaction,
+    TransactionAllocation,
+    MemberGameweekExemption,
+    WAIVED_FINE_GAMEWEEKS,
+)
 
 from treasury.forms import PaymentForm, LogMpesaPaymentForm
 from treasury.services.ledger_matrix import build_financial_ledger_matrix, get_active_gw_flagged_summary
 
 from treasury.services.pot_calculator import get_treasury_summary, get_member_financial_leaderboard
+from treasury.services.reconciliation import (
+    compute_league_ledger,
+    get_member_ledger_summary,
+    get_chronological_ledger_data,
+    reconcile_financial_ledger,
+)
 from treasury.decorators import treasury_admin_required
 from treasury.services.payment_allocation import (
     process_bulk_payment_carryover,
@@ -79,18 +95,32 @@ def treasury_lock_view(request):
 
 def financial_ledger_view(request):
     """
-    Publicly accessible Financial Ledger split into 2 views/tabs:
-    1. GW Contributions (Matrix grid of Members x GW payments, fines, with large GW Totals)
-    2. Earnings (Leaderboard of Total Paid, Fines, Prizes Won, Net P/L, plus interactive analytics charts)
+    Publicly accessible Financial Ledger split into 3 transparent views/tabs:
+    1. GW Contributions (Matrix grid of Members x GW payments, fines, row/col totals)
+    2. Chronological Audit (GW-by-GW progression and ordered transaction allocations with EAT timestamps)
+    3. Earnings & Graphs (Leaderboard of Contributions, Fines, Prizes Won, Net P/L, plus Chart.js charts)
     Includes Active Gameweek Flagged & Ticking Bomb Radar.
     """
-    active_tab = request.GET.get('tab', 'contributions')  # 'contributions' or 'earnings'
+    active_tab = request.GET.get('tab', 'contributions')
+    if active_tab not in ('contributions', 'chronological', 'earnings'):
+        active_tab = 'contributions'
     selected_gw = request.GET.get('radar_gw')
-    
+    member_filter_id = request.GET.get('member')
+
     matrix_data = build_financial_ledger_matrix(max_gws=38)
     treasury = get_treasury_summary()
     earnings_leaderboard = get_member_financial_leaderboard()
     flagged_summary = get_active_gw_flagged_summary(target_gw_num=selected_gw)
+
+    all_members = list(Member.objects.filter(is_active=True).order_by('manager_name'))
+    selected_member = None
+    if member_filter_id:
+        try:
+            selected_member = Member.objects.filter(pk=int(member_filter_id), is_active=True).first()
+        except (TypeError, ValueError):
+            selected_member = None
+
+    chronological_data = get_chronological_ledger_data(max_gws=38, member=selected_member)
 
     context = {
         'active_tab': active_tab,
@@ -98,6 +128,9 @@ def financial_ledger_view(request):
         'treasury': treasury,
         'earnings_leaderboard': earnings_leaderboard,
         'flagged_summary': flagged_summary,
+        'chronological': chronological_data,
+        'all_members': all_members,
+        'selected_member': selected_member,
     }
     return render(request, 'dashboard/ledger.html', context)
 
@@ -348,43 +381,61 @@ def payment_edit_view(request, payment_id):
             verified = form.cleaned_data.get('verified', True)
 
             standard_rate = Decimal('150.00')
-            if new_amount > standard_rate:
-                # Cap this payment at 150 and rollover excess to next GWs
-                payment.amount_paid = standard_rate
-                payment.timestamp_received = timestamp
-                payment.mpesa_code = mpesa_code
-                payment.notes = notes
-                payment.verified = verified
-                payment.save()
+            with db_transaction.atomic():
+                if new_amount > standard_rate:
+                    # Cap this payment at 150 and rollover excess to next GWs
+                    payment.amount_paid = standard_rate
+                    payment.timestamp_received = timestamp
+                    payment.mpesa_code = mpesa_code
+                    payment.notes = notes
+                    payment.verified = verified
+                    payment.save()
 
-                excess = new_amount - standard_rate
-                next_gw = Gameweek.objects.filter(number__gt=gameweek.number).order_by('number').first()
-                if next_gw and excess > Decimal('0.00'):
-                    allocate_payment_with_rollover(
-                        member=member,
-                        start_gw=next_gw,
-                        total_amount=excess,
-                        timestamp=timestamp,
-                        mpesa_code=mpesa_code,
-                        notes=f"Excess rollover from GW {gameweek.number} payment edit",
-                        verified=verified,
-                        is_prize=False
+                    excess = new_amount - standard_rate
+                    next_gw = Gameweek.objects.filter(number__gt=gameweek.number).order_by('number').first()
+                    if next_gw and excess > Decimal('0.00'):
+                        allocate_payment_with_rollover(
+                            member=member,
+                            start_gw=next_gw,
+                            total_amount=excess,
+                            timestamp=timestamp,
+                            mpesa_code=mpesa_code,
+                            notes=f"Excess rollover from GW {gameweek.number} payment edit",
+                            verified=verified,
+                            is_prize=False
+                        )
+
+                    reconcile_financial_ledger(apply_changes=True, member=member)
+                    AuditLog.objects.create(
+                        action='PAYMENT_UPDATED',
+                        description=f"Updated payment ID #{payment.id} for {member.manager_name} (GW {gameweek.number}) to Ksh. 150.00 and rolled over Ksh. {excess:,.2f} to future GWs.",
+                        performed_by='Treasurer'
                     )
+                    messages.success(request, f"✅ Payment for {member.manager_name} (GW {gameweek.number}) capped at Ksh. 150.00, and excess Ksh. {excess:,.2f} rolled over to subsequent GWs.")
+                else:
+                    updated_payment = form.save()
+                    # Keep standalone TransactionAllocation & PaymentTransaction synchronized when single-purpose
+                    contrib_allocs = list(updated_payment.allocation_records.filter(allocation_type='CONTRIBUTION').select_related('transaction'))
+                    if len(contrib_allocs) == 1:
+                        alloc = contrib_allocs[0]
+                        tx = alloc.transaction
+                        tx_alloc_count = tx.allocation_records.count()
+                        if tx_alloc_count == 1:
+                            alloc.amount = updated_payment.amount_paid
+                            alloc.save(update_fields=['amount'])
+                            tx.amount = updated_payment.amount_paid
+                            tx.timestamp_received = updated_payment.timestamp_received
+                            tx.mpesa_code = updated_payment.mpesa_code
+                            tx.verified = updated_payment.verified
+                            tx.save(update_fields=['amount', 'timestamp_received', 'mpesa_code', 'verified'])
 
-                AuditLog.objects.create(
-                    action='PAYMENT_UPDATED',
-                    description=f"Updated payment ID #{payment.id} for {member.manager_name} (GW {gameweek.number}) to Ksh. 150.00 and rolled over Ksh. {excess:,.2f} to future GWs.",
-                    performed_by='Treasurer'
-                )
-                messages.success(request, f"✅ Payment for {member.manager_name} (GW {gameweek.number}) capped at Ksh. 150.00, and excess Ksh. {excess:,.2f} rolled over to subsequent GWs.")
-            else:
-                updated_payment = form.save()
-                AuditLog.objects.create(
-                    action='PAYMENT_UPDATED',
-                    description=f"Updated payment ID #{updated_payment.id} for {updated_payment.member.manager_name} (GW {updated_payment.gameweek.number}) to Ksh. {updated_payment.amount_paid}.",
-                    performed_by='Treasurer'
-                )
-                messages.success(request, f"✅ Payment for {updated_payment.member.manager_name} (GW {updated_payment.gameweek.number}) updated successfully.")
+                    reconcile_financial_ledger(apply_changes=True, member=updated_payment.member)
+                    AuditLog.objects.create(
+                        action='PAYMENT_UPDATED',
+                        description=f"Updated payment ID #{updated_payment.id} for {updated_payment.member.manager_name} (GW {updated_payment.gameweek.number}) to Ksh. {updated_payment.amount_paid}.",
+                        performed_by='Treasurer'
+                    )
+                    messages.success(request, f"✅ Payment for {updated_payment.member.manager_name} (GW {updated_payment.gameweek.number}) updated successfully.")
             return redirect('treasurer_portal')
     else:
         # Pre-format datetime-local for input
@@ -538,15 +589,16 @@ def api_check_deadline(request):
             gw = None
 
     if not gw and member:
-        # Auto-detect earliest unpaid / partial gameweek for member
-        joined_gw = getattr(member, 'joined_gameweek', 1)
-        for g in Gameweek.objects.filter(number__gte=joined_gw).order_by('number'):
-            p = Payment.objects.filter(member=member, gameweek=g, verified=True).first()
-            paid = p.amount_paid if p else Decimal('0.00')
-            if paid < standard_due:
-                gw = g
+        # Auto-detect earliest unpaid / partial GW or unpaid fine GW for member
+        stmt = get_member_ledger_summary(member, max_gws=38)
+        for c in stmt['all_cells']:
+            if c['is_pardoned']:
+                continue
+            if c['contrib_remaining'] > Decimal('0.00') or (c['gw_started'] and c['fine_unpaid_amount'] > Decimal('0.00')):
+                gw = c['gw']
                 break
         if not gw:
+            joined_gw = getattr(member, 'joined_gameweek', 1)
             gw = Gameweek.objects.filter(number__gte=joined_gw).order_by('-number').first()
 
     if not gw:
@@ -555,15 +607,32 @@ def api_check_deadline(request):
     if not gw:
         return JsonResponse({'error': 'No gameweek available'}, status=400)
 
-    is_waived = gw.number in WAIVED_FINE_GAMEWEEKS
+    is_gw_waived = gw.number in WAIVED_FINE_GAMEWEEKS
     existing_paid = Decimal('0.00')
+    fine_already_paid = Decimal('0.00')
     has_existing = False
     existing_p = None
+    is_manual_waived = False
+    is_pardoned = False
     if member:
-        existing_p = Payment.objects.filter(member=member, gameweek=gw).first()
+        if gw.number < getattr(member, 'joined_gameweek', 1):
+            is_pardoned = True
+        ex = MemberGameweekExemption.objects.filter(member=member, gameweek=gw, is_active=True).first()
+        if ex:
+            if ex.exemption_type == 'GW_PARDON':
+                is_pardoned = True
+            elif ex.exemption_type == 'FINE_WAIVER':
+                is_manual_waived = True
+        existing_p = Payment.objects.filter(member=member, gameweek=gw, verified=True).first()
         if existing_p:
-            existing_paid = existing_p.amount_paid
+            existing_paid = min(existing_p.amount_paid, standard_due)
+            fine_already_paid = existing_p.fine_paid_amount
             has_existing = True
+            if existing_p.fine_waived:
+                is_manual_waived = True
+
+    is_waived = is_gw_waived or is_manual_waived or is_pardoned
+    gw_started = (gw.status in ['active', 'finalizing', 'finished']) or bool(gw.start_time and timezone.now() >= gw.start_time)
 
     is_late = False
     if not is_waived:
@@ -571,31 +640,40 @@ def api_check_deadline(request):
             is_late = True
         elif gw.start_time and ts and ts > gw.start_time:
             is_late = True
+        elif gw_started and existing_paid < standard_due:
+            is_late = True
 
     late_fine = Decimal('50.00') if is_late else Decimal('0.00')
-    balance_due = max(Decimal('0.00'), standard_due - existing_paid)
+    fine_due = max(Decimal('0.00'), late_fine - fine_already_paid) if is_late else Decimal('0.00')
+    contrib_due = Decimal('0.00') if is_pardoned else max(Decimal('0.00'), standard_due - existing_paid)
+    balance_due = contrib_due + fine_due
 
     # Recommended amount
-    if has_existing and balance_due > Decimal('0.00'):
+    if balance_due > Decimal('0.00'):
         recommended_amount = balance_due
     else:
         recommended_amount = standard_due
 
-    eat_tz = pytz.timezone('Africa/Nairobi')
     dl_local = gw.start_time_eat.strftime('%b %d, %Y at %I:%M %p EAT') if gw.start_time else 'N/A'
 
-    if member and has_existing and existing_paid < standard_due:
-        msg = f"ℹ️ {member.manager_name} has existing partial payment of Ksh. {existing_paid:,.2f} on {gw.name}. New payment will complete {gw.name} (Bal: Ksh. {balance_due:,.2f}) and cascade any excess to next GWs via FIFO."
+    if member and is_pardoned:
+        msg = f"🛡️ {gw.name} is Pardoned for {member.manager_name} (Ksh. 0.00 due)."
+    elif member and contrib_due == Decimal('0.00') and fine_due > Decimal('0.00'):
+        msg = f"⚠️ {member.manager_name} has cleared {gw.name} fee but owes Ksh. {fine_due:,.2f} unpaid late fine."
+    elif member and has_existing and contrib_due > Decimal('0.00'):
+        fine_note = f" + Ksh. {fine_due:,.2f} fine" if fine_due > Decimal('0.00') else ""
+        msg = f"ℹ️ {member.manager_name} has existing partial payment of Ksh. {existing_paid:,.2f} on {gw.name}. Remaining for {gw.name}: Ksh. {balance_due:,.2f}{fine_note}; excess cascades via FIFO."
     elif member and not has_existing:
         joined_note = f" (joined GW {member.joined_gameweek})" if getattr(member, 'joined_gameweek', 1) > 1 and gw.number == member.joined_gameweek else ""
-        msg = f"ℹ️ Auto FIFO: Payment for {member.manager_name} will start sequentially at {gw.name}{joined_note} and cascade in Ksh. 150 increments across future unpaid GWs."
+        fine_note = f" (+ Ksh. {fine_due:,.2f} late fine)" if fine_due > Decimal('0.00') else ""
+        msg = f"ℹ️ Auto FIFO: Payment for {member.manager_name} will start sequentially at {gw.name}{joined_note} (Due: Ksh. {balance_due:,.2f}{fine_note}) and cascade across future unpaid GWs."
     elif is_waived:
         waiver_reason = {
             1: "Season Kickoff Waiver",
             2: "Early Season Setup Waiver",
             19: "Mid-Season Holiday Waiver",
             38: "Season Finale Waiver",
-        }.get(gw.number, "Waiver Gameweek")
+        }.get(gw.number, "Approved Waiver")
         msg = f"🎁 {gw.name} Fine Waiver ({waiver_reason}): No late fine applies."
     elif is_late:
         msg = f"⚠️ Payment timestamp is after {gw.name} start / kickoff ({dl_local}). Ksh. 50 Late Fine applied (Total: Ksh. 200)."
@@ -605,8 +683,11 @@ def api_check_deadline(request):
     return JsonResponse({
         'is_late': is_late,
         'is_waived': is_waived,
+        'is_pardoned': is_pardoned,
         'has_existing': has_existing,
         'existing_paid': float(existing_paid),
+        'contrib_due': float(contrib_due),
+        'fine_due': float(fine_due),
         'balance_due': float(balance_due),
         'gw_name': gw.name,
         'gw_number': gw.number,

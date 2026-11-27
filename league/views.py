@@ -254,18 +254,29 @@ import json
 def manager_detail_view(request, member_id):
     """
     Individual Manager performance profile, personal interactive graph, and financial statement.
+    Financial figures derive directly from the canonical reconciliation engine so that
+    Manager Payment Statement and Financial Ledger never diverge.
     """
+    from treasury.services.reconciliation import get_member_ledger_summary
+
     member = get_object_or_404(Member, pk=member_id)
     gw_results = member.gw_results.select_related('gameweek').order_by('gameweek__number')
     payments = member.payments.select_related('gameweek').order_by('gameweek__number')
-    transactions = member.transactions.select_related('starting_gameweek').prefetch_related('allocations', 'allocations__gameweek').order_by('-timestamp_received')
+    transactions = member.transactions.select_related('starting_gameweek').prefetch_related(
+        'allocations',
+        'allocations__gameweek',
+        'allocation_records__payment__gameweek',
+    ).order_by('-timestamp_received', '-id')
 
-    # Aggregates
+    statement = get_member_ledger_summary(member, max_gws=38)
+    statement_summary = statement['summary']
+
+    # Aggregates (canonical parity with Financial Ledger)
     total_points = member.total_overall_points
     total_won = member.total_prizes_won
-    total_paid = member.total_paid_contributions
-    total_fines = member.total_fines_incurred
-    net_pl = member.net_profit_loss
+    total_paid = statement_summary['total_paid']
+    total_fines = statement_summary['total_fines']
+    net_pl = statement_summary['net_pl']
 
     # Gameweek performance data for Chart.js
     gws_with_results = list(Gameweek.objects.filter(results__isnull=False).distinct().order_by('number'))
@@ -363,6 +374,10 @@ def manager_detail_view(request, member_id):
         'gw_results': gw_results,
         'payments': payments,
         'transactions': transactions,
+        'statement': statement,
+        'statement_summary': statement_summary,
+        'statement_cells': statement['cells'],
+        'all_statement_cells': statement['all_cells'],
         'total_points': total_points,
         'total_won': total_won,
         'total_paid': total_paid,
