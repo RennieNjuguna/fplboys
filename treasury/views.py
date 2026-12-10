@@ -640,7 +640,7 @@ def api_check_deadline(request):
             is_late = True
         elif gw.start_time and ts and ts > gw.start_time:
             is_late = True
-        elif gw_started and existing_paid < standard_due:
+        elif not gw.start_time and gw_started and existing_paid < standard_due:
             is_late = True
 
     late_fine = Decimal('50.00') if is_late else Decimal('0.00')

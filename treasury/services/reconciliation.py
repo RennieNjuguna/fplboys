@@ -13,6 +13,7 @@ from treasury.models import (
     MemberGameweekExemption,
     AuditLog,
     WAIVED_FINE_GAMEWEEKS,
+    is_prize_rollover_transaction,
 )
 
 EAT_TZ = pytz.timezone('Africa/Nairobi')
@@ -33,6 +34,41 @@ def _format_ksh_short(amount: Decimal) -> str:
     if val == val.to_integral_value():
         return f"Ksh. {int(val):,}"
     return f"Ksh. {val:,.2f}"
+
+
+def _evaluate_contrib_lateness(payment, contrib_allocs, gw_start_time):
+    """
+    Evaluate contribution timestamps while exempting PRIZE_ROLLOVER contributions.
+    Returns (late_by_ts, late_cash_ts, first_ts, last_contrib_ts, is_prize_only).
+    """
+    if contrib_allocs:
+        first_ts = min(a.transaction.timestamp_received for a in contrib_allocs)
+        last_contrib_ts = max(a.transaction.timestamp_received for a in contrib_allocs)
+        non_prize_ts = [
+            a.transaction.timestamp_received
+            for a in contrib_allocs
+            if a.transaction
+            and not is_prize_rollover_transaction(a.transaction)
+            and a.transaction.timestamp_received
+        ]
+        max_cash_ts = max(non_prize_ts) if non_prize_ts else None
+        late_cash_ts = max_cash_ts if (max_cash_ts and gw_start_time and max_cash_ts > gw_start_time) else None
+        is_prize_only = len(non_prize_ts) == 0
+        return bool(late_cash_ts), late_cash_ts, first_ts, last_contrib_ts, is_prize_only
+
+    first_ts = payment.timestamp_received
+    last_contrib_ts = payment.timestamp_received
+    is_prize_only = (
+        is_prize_rollover_transaction(payment.transaction)
+        if payment.transaction_id
+        else ('PRIZE' in (payment.mpesa_code or '').upper())
+    )
+    late_cash_ts = (
+        last_contrib_ts
+        if (not is_prize_only and gw_start_time and last_contrib_ts and last_contrib_ts > gw_start_time)
+        else None
+    )
+    return bool(late_cash_ts), late_cash_ts, first_ts, last_contrib_ts, is_prize_only
 
 
 def compute_league_ledger(max_gws=38, target_member=None, as_of=None) -> dict:
@@ -197,6 +233,7 @@ def compute_league_ledger(max_gws=38, target_member=None, as_of=None) -> dict:
                         tx = a.transaction
                         tx_is_late_contrib = bool(
                             a.allocation_type == 'CONTRIBUTION'
+                            and not is_prize_rollover_transaction(tx)
                             and not is_gw_pardon
                             and not is_fine_waived
                             and gw.start_time
@@ -214,6 +251,11 @@ def compute_league_ledger(max_gws=38, target_member=None, as_of=None) -> dict:
                             'is_late_event': tx_is_late_contrib or a.allocation_type in ('LATE_FINE', 'FINE'),
                         })
                 else:
+                    tx_type_fallback = (
+                        payment.transaction.transaction_type
+                        if payment.transaction
+                        else ('PRIZE_ROLLOVER' if 'PRIZE' in (payment.mpesa_code or '').upper() else 'MPESA')
+                    )
                     tx_events.append({
                         'tx_id': payment.transaction_id,
                         'allocation_type': 'CONTRIBUTION',
@@ -221,8 +263,8 @@ def compute_league_ledger(max_gws=38, target_member=None, as_of=None) -> dict:
                         'timestamp': payment.timestamp_received,
                         'timestamp_eat': _format_eat(payment.timestamp_received),
                         'mpesa_code': payment.mpesa_code or '-',
-                        'transaction_type': payment.transaction.transaction_type if payment.transaction else ('PRIZE_ROLLOVER' if 'PRIZE' in (payment.mpesa_code or '') else 'MPESA'),
-                        'is_late_event': bool(payment.is_late and not is_fine_waived),
+                        'transaction_type': tx_type_fallback,
+                        'is_late_event': bool(payment.is_late and not is_fine_waived and tx_type_fallback != 'PRIZE_ROLLOVER'),
                     })
 
             if is_gw_pardon:
@@ -248,19 +290,14 @@ def compute_league_ledger(max_gws=38, target_member=None, as_of=None) -> dict:
                 if gw_started:
                     col_totals[gw.id]['expected_charge'] += base_charge
 
+                late_cash_ts = None
                 if payment:
                     contrib_paid = min(payment.amount_paid, STANDARD_CONTRIBUTION)
-                    if contrib_allocs:
-                        first_ts = min(a.transaction.timestamp_received for a in contrib_allocs)
-                        last_contrib_ts = max(a.transaction.timestamp_received for a in contrib_allocs)
-                    else:
-                        first_ts = payment.timestamp_received
-                        last_contrib_ts = payment.timestamp_received
-
-                    late_by_ts = bool(
-                        (gw.start_time and last_contrib_ts and last_contrib_ts > gw.start_time)
-                        or (not p_allocs and payment.is_late)
+                    late_by_ts, late_cash_ts, first_ts, last_contrib_ts, is_prize_only = _evaluate_contrib_lateness(
+                        payment, contrib_allocs, gw.start_time
                     )
+                    if not p_allocs and payment.is_late and not is_prize_only:
+                        late_by_ts = True
                 else:
                     contrib_paid = Decimal('0.00')
                     first_ts = None
@@ -302,9 +339,10 @@ def compute_league_ledger(max_gws=38, target_member=None, as_of=None) -> dict:
                     fine_unpaid_amt = max(Decimal('0.00'), fine_applied - fine_paid_amt)
                     fine_status = 'PAID' if fine_unpaid_amt == Decimal('0.00') else 'UNPAID'
 
-                    if late_by_ts and last_contrib_ts:
+                    if late_by_ts and (late_cash_ts or last_contrib_ts):
+                        ts_for_reason = late_cash_ts or last_contrib_ts
                         fine_reason = (
-                            f"Paid {_format_eat(last_contrib_ts)} after GW {gw.number} kickoff "
+                            f"Paid {_format_eat(ts_for_reason)} after GW {gw.number} kickoff "
                             f"({_format_eat(gw.start_time)})"
                         )
                     else:
@@ -616,7 +654,12 @@ def get_chronological_ledger_data(max_gws=38, member=None) -> dict:
         alloc_details = []
         for a in allocs:
             g = a.payment.gameweek
-            is_after_start = bool(g.start_time and tx.timestamp_received and tx.timestamp_received > g.start_time)
+            is_after_start = bool(
+                not is_prize_rollover_transaction(tx)
+                and g.start_time
+                and tx.timestamp_received
+                and tx.timestamp_received > g.start_time
+            )
             is_gw_waived = g.number in WAIVED_FINE_GAMEWEEKS
             is_pardoned = g.number < getattr(tx.member, 'joined_gameweek', 1)
             alloc_details.append({
@@ -665,7 +708,10 @@ def reconcile_financial_ledger(apply_changes=True, member=None, log_if_clean=Fal
        of unpaid late fines.
     5. Validates GW1..latest invariants and reports any discrepancies.
     """
-    from treasury.services.payment_allocation import audit_and_fix_neglected_fines
+    from treasury.services.payment_allocation import (
+        allocate_payment_with_rollover,
+        audit_and_fix_neglected_fines,
+    )
 
     repairs = []
     warnings = []
@@ -732,6 +778,8 @@ def reconcile_financial_ledger(apply_changes=True, member=None, log_if_clean=Fal
             for e in MemberGameweekExemption.objects.filter(is_active=True)
         }
 
+        allowed_fine_by_payment_id = {}
+
         def _sync_payments_from_allocations(record_repairs: bool):
             payments_qs = Payment.objects.select_related('member', 'gameweek', 'transaction').order_by('member_id', 'gameweek__number')
             if member is not None:
@@ -777,7 +825,7 @@ def reconcile_financial_ledger(apply_changes=True, member=None, log_if_clean=Fal
                         p.transaction = contrib_allocs[0].transaction
                         update_fields.append('transaction')
 
-                # Evaluate late/waiver/fine flags strictly preserving waivers & pardons
+                # Evaluate late/waiver/fine flags strictly preserving waivers, pardons, and prize rollovers
                 if is_gw_waived or is_gw_pardon:
                     if p.is_late:
                         if record_repairs:
@@ -799,6 +847,7 @@ def reconcile_financial_ledger(apply_changes=True, member=None, log_if_clean=Fal
                             repairs.append(f"Payment #{p.id} ({m.manager_name} GW {gw.number}) cleared misleading fine_paid=True on waived GW")
                         p.fine_paid = False
                         update_fields.append('fine_paid')
+                    allowed_fine_by_payment_id[p.id] = Decimal('0.00')
                 elif is_manual_waived:
                     if not p.fine_waived:
                         p.fine_waived = True
@@ -811,11 +860,9 @@ def reconcile_financial_ledger(apply_changes=True, member=None, log_if_clean=Fal
                     if p.fine_paid:
                         p.fine_paid = False
                         update_fields.append('fine_paid')
+                    allowed_fine_by_payment_id[p.id] = Decimal('0.00')
                 else:
-                    if contrib_allocs:
-                        calc_late = bool(gw.start_time and p.timestamp_received > gw.start_time)
-                    else:
-                        calc_late = bool(gw.start_time and p.timestamp_received and p.timestamp_received > gw.start_time)
+                    calc_late, _, _, _, _ = _evaluate_contrib_lateness(p, contrib_allocs, gw.start_time)
 
                     if p.is_late != calc_late:
                         if record_repairs:
@@ -839,6 +886,7 @@ def reconcile_financial_ledger(apply_changes=True, member=None, log_if_clean=Fal
                                     repairs.append(f"Payment #{p.id} ({m.manager_name} GW {gw.number}) fine_paid {p.fine_paid} -> {calc_fine_paid}")
                                 p.fine_paid = calc_fine_paid
                                 update_fields.append('fine_paid')
+                        allowed_fine_by_payment_id[p.id] = p.late_fine_amount
                     else:
                         if p.late_fine_amount != Decimal('0.00'):
                             if record_repairs:
@@ -850,11 +898,108 @@ def reconcile_financial_ledger(apply_changes=True, member=None, log_if_clean=Fal
                                 repairs.append(f"Payment #{p.id} ({m.manager_name} GW {gw.number}) non-late fine_paid -> False")
                             p.fine_paid = False
                             update_fields.append('fine_paid')
+                        allowed_fine_by_payment_id[p.id] = Decimal('0.00')
 
                 if apply_changes and update_fields:
                     Payment.objects.filter(pk=p.pk).update(**{f: getattr(p, f) for f in update_fields})
 
         _sync_payments_from_allocations(record_repairs=True)
+
+        # 3b. Reverse erroneous LATE_FINE allocations (e.g. fines charged on PRIZE_ROLLOVER or waived GWs)
+        # and reallocate the freed funds forward on each source transaction.
+        erroneous_fine_payments = Payment.objects.filter(
+            allocation_records__allocation_type__in=['LATE_FINE', 'FINE'],
+            allocation_records__transaction__verified=True,
+        ).distinct().select_related('member', 'gameweek').order_by('member_id', 'gameweek__number')
+        if member is not None:
+            erroneous_fine_payments = erroneous_fine_payments.filter(member=member)
+
+        freed_by_tx = {}
+        for p in list(erroneous_fine_payments):
+            allowed_fine = allowed_fine_by_payment_id.get(p.id, Decimal('0.00'))
+            fine_allocs = list(
+                p.allocation_records.filter(
+                    allocation_type__in=['LATE_FINE', 'FINE'],
+                    transaction__verified=True,
+                ).select_related('transaction').order_by('transaction__timestamp_received', 'id')
+            )
+            remaining_allowed = allowed_fine
+            for alloc in fine_allocs:
+                if alloc.amount <= remaining_allowed:
+                    remaining_allowed -= alloc.amount
+                    continue
+
+                excess_amt = alloc.amount - remaining_allowed
+                remaining_allowed = Decimal('0.00')
+                tx = alloc.transaction
+                repairs.append(
+                    f"Reversed erroneous Ksh. {excess_amt:,.2f} fine allocation on "
+                    f"{p.member.manager_name} GW {p.gameweek.number} (Tx #{tx.id}) and reallocated forward"
+                )
+                if not apply_changes:
+                    continue
+
+                if excess_amt >= alloc.amount:
+                    alloc.delete()
+                else:
+                    alloc.amount -= excess_amt
+                    alloc.save(update_fields=['amount'])
+
+                if is_prize_rollover_transaction(tx):
+                    rem = excess_amt
+                    payout_candidates = list(
+                        PrizePayout.objects.filter(
+                            transaction=tx,
+                            gameweek=p.gameweek,
+                            payout_method='REINVESTED',
+                        ).order_by('id')
+                    )
+                    # Prefer removing fine-tagged PrizePayout rows first
+                    payout_candidates.sort(key=lambda pp: ('fine' not in (pp.notes or '').lower(), pp.id))
+                    for pp in payout_candidates:
+                        if rem <= Decimal('0.00'):
+                            break
+                        if pp.amount <= rem:
+                            rem -= pp.amount
+                            pp.delete()
+                        else:
+                            pp.amount -= rem
+                            pp.save(update_fields=['amount'])
+                            rem = Decimal('0.00')
+
+                entry = freed_by_tx.get(tx.id)
+                if entry:
+                    freed_by_tx[tx.id] = (tx, entry[1] + excess_amt, min(entry[2], p.gameweek.number))
+                else:
+                    freed_by_tx[tx.id] = (tx, excess_amt, p.gameweek.number)
+
+            if apply_changes and allowed_fine <= Decimal('0.00') and p.amount_paid <= Decimal('0.00') and not p.allocation_records.exists():
+                p.delete()
+
+        if apply_changes and freed_by_tx:
+            for tx, freed_amt, min_gw_num in sorted(
+                freed_by_tx.values(), key=lambda item: (item[0].timestamp_received, item[0].id)
+            ):
+                start_gw = Gameweek.objects.filter(number=min_gw_num).first()
+                allocate_payment_with_rollover(
+                    member=tx.member,
+                    start_gw=start_gw,
+                    total_amount=freed_amt,
+                    timestamp=tx.timestamp_received,
+                    mpesa_code=tx.mpesa_code,
+                    verified=tx.verified,
+                    is_prize=is_prize_rollover_transaction(tx),
+                    transaction_obj=tx,
+                    create_audit_log=False,
+                )
+                first_alloc = tx.allocation_records.select_related('payment__gameweek').order_by('payment__gameweek__number').first()
+                if first_alloc and (
+                    tx.starting_gameweek_id is None
+                    or not tx.allocation_records.filter(payment__gameweek_id=tx.starting_gameweek_id).exists()
+                ):
+                    tx.starting_gameweek = first_alloc.payment.gameweek
+                    tx.save(update_fields=['starting_gameweek'])
+            _sync_payments_from_allocations(record_repairs=False)
 
         if apply_changes:
             neglected_repairs = audit_and_fix_neglected_fines(member=member)

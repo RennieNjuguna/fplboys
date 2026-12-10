@@ -12,11 +12,16 @@ from treasury.models import (
     Payment,
     PaymentTransaction,
     TransactionAllocation,
+    PrizePayout,
     MemberGameweekExemption,
     AuditLog,
     WAIVED_FINE_GAMEWEEKS,
 )
-from treasury.services.payment_allocation import allocate_payment_with_rollover
+from treasury.services.payment_allocation import (
+    allocate_payment_with_rollover,
+    apply_winnings_to_future_gameweeks,
+    get_member_available_prize_balance,
+)
 from treasury.services.ledger_matrix import build_financial_ledger_matrix, get_active_gw_flagged_summary
 from treasury.services.pot_calculator import get_treasury_summary, get_member_financial_leaderboard
 from treasury.services.reconciliation import (
@@ -400,3 +405,240 @@ class ComprehensiveLedgerAndReconciliationTest(TestCase):
         # Management command test
         call_command('reconcile_ledger', '--dry-run')
         self.assertEqual(len(chronological['tx_timeline']), 3)
+
+    def test_prize_rollover_after_kickoff_incurs_no_fine_and_keeps_prize_eligibility(self):
+        """
+        Prize rollover (PRIZE_ROLLOVER) contributions applied after GW kickoff never incur
+        late fines or disqualify the member from GW prizes, while late M-Pesa cash still does.
+        """
+        from league.services.payout_engine import is_member_eligible_for_prize
+
+        # Alice pays GW1..3 on time and wins 75 in GW2 + 250 in GW3
+        allocate_payment_with_rollover(
+            member=self.m1,
+            start_gw=self.gws[1],
+            total_amount=Decimal('450.00'),
+            timestamp=self.gws[1].start_time - timedelta(days=1),
+            mpesa_code="ALICE_1_3",
+        )
+        GameweekResult.objects.create(
+            member=self.m1, gameweek=self.gws[2], gw_points=70, net_points=70,
+            gw_prize_won=Decimal('75.00'), is_top3=True, league_rank=3,
+        )
+        GameweekResult.objects.create(
+            member=self.m1, gameweek=self.gws[3], gw_points=85, net_points=85,
+            gw_prize_won=Decimal('250.00'), is_top3=True, league_rank=1,
+        )
+
+        # Before GW4 kickoff: 75 prize rolls into GW4
+        apply_winnings_to_future_gameweeks(
+            self.m1, Decimal('75.00'), start_gw_number=4,
+            timestamp=self.gws[4].start_time - timedelta(hours=2),
+        )
+        # 17 minutes AFTER GW4 kickoff: remaining 250 prize rolls over (like Renny's GW14 -> GW15 -> GW16)
+        apply_winnings_to_future_gameweeks(
+            self.m1, Decimal('250.00'),
+            timestamp=self.gws[4].start_time + timedelta(minutes=17),
+        )
+
+        p4 = Payment.objects.get(member=self.m1, gameweek=self.gws[4])
+        p5 = Payment.objects.get(member=self.m1, gameweek=self.gws[5])
+        p6 = Payment.objects.get(member=self.m1, gameweek=self.gws[6])
+        self.assertEqual(p4.amount_paid, Decimal('150.00'))
+        self.assertFalse(p4.is_late)
+        self.assertEqual(p4.late_fine_amount, Decimal('0.00'))
+        self.assertFalse(p4.fine_paid)
+        self.assertEqual(p5.amount_paid, Decimal('150.00'))
+        self.assertFalse(p5.is_late)
+        self.assertEqual(p6.amount_paid, Decimal('25.00'))
+        self.assertFalse(p6.is_late)
+        self.assertTrue(is_member_eligible_for_prize(self.m1, self.gws[4]))
+
+        late_rollover_tx = PaymentTransaction.objects.filter(
+            member=self.m1, transaction_type='PRIZE_ROLLOVER', amount=Decimal('250.00')
+        ).first()
+        self.assertFalse(late_rollover_tx.is_late)
+        self.assertEqual(late_rollover_tx.fines_settled, Decimal('0.00'))
+        self.assertEqual(late_rollover_tx.fines_triggered, Decimal('0.00'))
+        self.assertEqual(
+            late_rollover_tx.allocations_summary_text,
+            "GW 4 (Ksh. 75) • GW 5 (Ksh. 150) • GW 6 (Ksh. 25)"
+        )
+
+        # Mixed case 1: Charlie pays 75 cash ON TIME before GW3 kickoff, then 75 PRIZE_ROLLOVER AFTER kickoff -> NO fine
+        allocate_payment_with_rollover(
+            member=self.m3, start_gw=self.gws[3], total_amount=Decimal('75.00'),
+            timestamp=self.gws[3].start_time - timedelta(hours=1), mpesa_code="CHARLIE_ONTIME_75",
+        )
+        GameweekResult.objects.create(
+            member=self.m3, gameweek=self.gws[2], gw_points=80, net_points=80,
+            gw_prize_won=Decimal('75.00'), is_top3=True, league_rank=2,
+        )
+        apply_winnings_to_future_gameweeks(
+            self.m3, Decimal('75.00'), start_gw_number=3,
+            timestamp=self.gws[3].start_time + timedelta(hours=1),
+        )
+        p_c3 = Payment.objects.get(member=self.m3, gameweek=self.gws[3])
+        self.assertEqual(p_c3.amount_paid, Decimal('150.00'))
+        self.assertFalse(p_c3.is_late)
+        self.assertEqual(p_c3.late_fine_amount, Decimal('0.00'))
+
+        # Mixed case 2: Bob receives 100 PRIZE_ROLLOVER before GW3 kickoff, then pays 50 M-PESA AFTER kickoff -> LATE (+50 fine)
+        GameweekResult.objects.create(
+            member=self.m2, gameweek=self.gws[2], gw_points=75, net_points=75,
+            gw_prize_won=Decimal('100.00'), is_top3=True, league_rank=3,
+        )
+        apply_winnings_to_future_gameweeks(
+            self.m2, Decimal('100.00'), start_gw_number=3,
+            timestamp=self.gws[3].start_time - timedelta(days=1),
+        )
+        allocate_payment_with_rollover(
+            member=self.m2, start_gw=self.gws[3], total_amount=Decimal('50.00'),
+            timestamp=self.gws[3].start_time + timedelta(minutes=30), mpesa_code="BOB_LATE_CASH_50",
+        )
+        p_b3 = Payment.objects.get(member=self.m2, gameweek=self.gws[3])
+        self.assertEqual(p_b3.amount_paid, Decimal('150.00'))
+        self.assertTrue(p_b3.is_late)
+        self.assertEqual(p_b3.late_fine_amount, Decimal('50.00'))
+
+        # Brand-new full 150 PRIZE_ROLLOVER after GW4 kickoff -> NO fine
+        GameweekResult.objects.create(
+            member=self.m3, gameweek=self.gws[3], gw_points=90, net_points=90,
+            gw_prize_won=Decimal('150.00'), is_top3=True, league_rank=1,
+        )
+        apply_winnings_to_future_gameweeks(
+            self.m3, Decimal('150.00'), start_gw_number=4,
+            timestamp=self.gws[4].start_time + timedelta(hours=3),
+        )
+        p_c4 = Payment.objects.get(member=self.m3, gameweek=self.gws[4])
+        self.assertEqual(p_c4.amount_paid, Decimal('150.00'))
+        self.assertFalse(p_c4.is_late)
+
+        # Ledger parity check for Alice (0 fines across all GWs, 25.00 advance on upcoming GW6)
+        stmt_alice = get_member_ledger_summary(self.m1, max_gws=38)['summary']
+        self.assertEqual(stmt_alice['total_fines'], Decimal('0.00'))
+        self.assertEqual(stmt_alice['total_fines_paid'], Decimal('0.00'))
+        self.assertEqual(stmt_alice['total_paid'], Decimal('775.00'))
+        self.assertEqual(stmt_alice['advance_credit'], Decimal('25.00'))
+        self.assertEqual(stmt_alice['overdue_due'], Decimal('0.00'))
+
+    def test_reconciliation_repairs_historical_prize_rollover_fine_and_reallocates(self):
+        """
+        Simulates a corrupted historical prize rollover (like Renny's GW14) where Ksh. 50
+        was erroneously charged as a LATE_FINE and deducted from the prize rollover.
+        Verifies dry-run detection, full reversal & forward reallocation (GW4 -> 150, GW5 -> 25),
+        PrizePayout consistency, and idempotency on second run.
+        """
+        allocate_payment_with_rollover(
+            member=self.m1, start_gw=self.gws[1], total_amount=Decimal('300.00'),
+            timestamp=self.gws[1].start_time - timedelta(days=1), mpesa_code="ALICE_1_2",
+        )
+        GameweekResult.objects.create(
+            member=self.m1, gameweek=self.gws[1], gw_points=70, net_points=70,
+            gw_prize_won=Decimal('75.00'), is_top3=True, league_rank=3,
+        )
+        GameweekResult.objects.create(
+            member=self.m1, gameweek=self.gws[2], gw_points=85, net_points=85,
+            gw_prize_won=Decimal('250.00'), is_top3=True, league_rank=1,
+        )
+
+        # Prior 75 prize rollover before GW3 kickoff
+        apply_winnings_to_future_gameweeks(
+            self.m1, Decimal('75.00'), start_gw_number=3,
+            timestamp=self.gws[3].start_time - timedelta(hours=4),
+        )
+        p3 = Payment.objects.get(member=self.m1, gameweek=self.gws[3])
+
+        # Simulate legacy/corrupted post-kickoff 250 PRIZE_ROLLOVER: 75 GW3 contrib + 50 GW3 fine + 125 GW4 contrib
+        late_ts = self.gws[3].start_time + timedelta(minutes=17)
+        tx_bad = PaymentTransaction.objects.create(
+            member=self.m1,
+            starting_gameweek=self.gws[3],
+            amount=Decimal('250.00'),
+            mpesa_code='PRIZE-WINNINGS',
+            transaction_type='PRIZE_ROLLOVER',
+            timestamp_received=late_ts,
+            verified=True,
+        )
+        TransactionAllocation.objects.create(transaction=tx_bad, payment=p3, amount=Decimal('75.00'), allocation_type='CONTRIBUTION')
+        TransactionAllocation.objects.create(transaction=tx_bad, payment=p3, amount=Decimal('50.00'), allocation_type='LATE_FINE')
+        Payment.objects.filter(pk=p3.pk).update(
+            amount_paid=Decimal('150.00'),
+            timestamp_received=late_ts,
+            is_late=True,
+            late_fine_amount=Decimal('50.00'),
+            fine_paid=True,
+        )
+        p4 = Payment.objects.create(
+            transaction=tx_bad,
+            member=self.m1,
+            gameweek=self.gws[4],
+            amount_paid=Decimal('125.00'),
+            timestamp_received=late_ts,
+            mpesa_code='PRIZE-WINNINGS',
+            verified=True,
+        )
+        TransactionAllocation.objects.create(transaction=tx_bad, payment=p4, amount=Decimal('125.00'), allocation_type='CONTRIBUTION')
+        PrizePayout.objects.create(
+            member=self.m1, gameweek=self.gws[3], transaction=tx_bad, amount=Decimal('75.00'),
+            payout_method='REINVESTED', notes='Reinvested prize into GW 3 contribution', disbursed_at=late_ts,
+        )
+        PrizePayout.objects.create(
+            member=self.m1, gameweek=self.gws[3], transaction=tx_bad, amount=Decimal('50.00'),
+            payout_method='REINVESTED', notes='Reinvested prize into GW 3 late fine', disbursed_at=late_ts,
+        )
+        PrizePayout.objects.create(
+            member=self.m1, gameweek=self.gws[4], transaction=tx_bad, amount=Decimal('125.00'),
+            payout_method='REINVESTED', notes='Reinvested prize into GW 4 contribution', disbursed_at=late_ts,
+        )
+
+        # Dry run detects repairs without mutating DB
+        dry = reconcile_financial_ledger(apply_changes=False, member=self.m1)
+        self.assertGreater(dry['repairs_count'], 0)
+        p3.refresh_from_db()
+        self.assertTrue(p3.is_late)
+        self.assertEqual(TransactionAllocation.objects.filter(transaction=tx_bad, allocation_type='LATE_FINE').count(), 1)
+
+        # Apply repair
+        res = reconcile_financial_ledger(apply_changes=True, member=self.m1)
+        self.assertGreater(res['repairs_count'], 0)
+        self.assertEqual(res['warnings'], [])
+
+        p3.refresh_from_db()
+        p4.refresh_from_db()
+        p5 = Payment.objects.get(member=self.m1, gameweek=self.gws[5])
+
+        self.assertEqual(p3.amount_paid, Decimal('150.00'))
+        self.assertFalse(p3.is_late)
+        self.assertEqual(p3.late_fine_amount, Decimal('0.00'))
+        self.assertFalse(p3.fine_paid)
+        self.assertEqual(p4.amount_paid, Decimal('150.00'))
+        self.assertEqual(p5.amount_paid, Decimal('25.00'))
+        self.assertEqual(p5.mpesa_code, 'PRIZE-WINNINGS')
+        self.assertFalse(p5.is_late)
+
+        self.assertEqual(TransactionAllocation.objects.filter(transaction=tx_bad, allocation_type='LATE_FINE').count(), 0)
+        self.assertEqual(
+            list(tx_bad.allocation_records.order_by('payment__gameweek__number').values_list('payment__gameweek__number', 'allocation_type', 'amount')),
+            [
+                (3, 'CONTRIBUTION', Decimal('75.00')),
+                (4, 'CONTRIBUTION', Decimal('150.00')),
+                (5, 'CONTRIBUTION', Decimal('25.00')),
+            ]
+        )
+        self.assertEqual(
+            tx_bad.allocations_summary_text,
+            "GW 3 (Ksh. 75) • GW 4 (Ksh. 150) • GW 5 (Ksh. 25)"
+        )
+        self.assertFalse(tx_bad.is_late)
+        self.assertEqual(get_member_available_prize_balance(self.m1), Decimal('0.00'))
+        reinvested_total = sum(
+            (pp.amount for pp in PrizePayout.objects.filter(transaction=tx_bad, payout_method='REINVESTED')),
+            Decimal('0.00'),
+        )
+        self.assertEqual(reinvested_total, Decimal('250.00'))
+
+        # Second run is 100% idempotent
+        res2 = reconcile_financial_ledger(apply_changes=True, member=self.m1)
+        self.assertEqual(res2['repairs_count'], 0)
+        self.assertTrue(res2['clean'])

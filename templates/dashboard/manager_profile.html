@@ -365,7 +365,7 @@
                             <td class="px-2 sm:px-3 py-3 text-center">
                                 {% if tx.fines_settled > 0 or tx.is_late %}
                                 <span class="bg-amber-950 text-amber-400 border border-amber-800 px-1.5 py-0.5 rounded text-[9px] sm:text-[10px] font-bold whitespace-nowrap">
-                                    Late ({% if tx.fines_settled > 0 %}+{{ tx.fines_settled|floatformat:-2 }} paid{% else %}{{ tx.fines_triggered|floatformat:-2 }} due{% endif %})
+                                    {% if tx.transaction_type == 'PRIZE_ROLLOVER' and tx.fines_settled > 0 %}Prize (+{{ tx.fines_settled|floatformat:-2 }} paid){% else %}Late ({% if tx.fines_settled > 0 %}+{{ tx.fines_settled|floatformat:-2 }} paid{% else %}{{ tx.fines_triggered|floatformat:-2 }} due{% endif %}){% endif %}
                                 </span>
                                 {% else %}
                                 <span class="bg-emerald-950 text-emerald-400 border border-emerald-800 px-1.5 py-0.5 rounded text-[9px] sm:text-[10px] font-bold whitespace-nowrap">

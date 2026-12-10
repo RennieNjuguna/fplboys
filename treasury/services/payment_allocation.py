@@ -79,6 +79,102 @@ def record_cash_payout(member: Member, amount: Decimal, gameweek=None, mpesa_ref
     return payout
 
 
+def _record_allocation_and_payout(
+    transaction_obj: PaymentTransaction,
+    payment: Payment,
+    amount: Decimal,
+    allocation_type: str,
+    is_prize: bool,
+    timestamp,
+):
+    """Create or merge a TransactionAllocation (and REINVESTED PrizePayout when prize-funded)."""
+    existing_alloc = TransactionAllocation.objects.filter(
+        transaction=transaction_obj,
+        payment=payment,
+        allocation_type=allocation_type,
+    ).first()
+    if existing_alloc:
+        existing_alloc.amount += amount
+        existing_alloc.save(update_fields=['amount'])
+    else:
+        TransactionAllocation.objects.create(
+            transaction=transaction_obj,
+            payment=payment,
+            amount=amount,
+            allocation_type=allocation_type,
+        )
+
+    if is_prize:
+        is_fine = allocation_type in ('LATE_FINE', 'FINE')
+        note_tag = 'fine' if is_fine else 'contribution'
+        note_text = (
+            f"Reinvested prize into GW {payment.gameweek.number} late fine"
+            if is_fine
+            else f"Reinvested prize into GW {payment.gameweek.number} contribution"
+        )
+        existing_payout = PrizePayout.objects.filter(
+            member=payment.member,
+            gameweek=payment.gameweek,
+            transaction=transaction_obj,
+            payout_method='REINVESTED',
+            notes__icontains=note_tag,
+        ).first()
+        if existing_payout:
+            existing_payout.amount += amount
+            existing_payout.save(update_fields=['amount'])
+        else:
+            PrizePayout.objects.create(
+                member=payment.member,
+                gameweek=payment.gameweek,
+                transaction=transaction_obj,
+                amount=amount,
+                payout_method='REINVESTED',
+                notes=note_text,
+                disbursed_at=timestamp,
+            )
+
+
+def _settle_payment_fine(
+    transaction_obj: PaymentTransaction,
+    payment: Payment,
+    remaining_balance: Decimal,
+    is_prize: bool,
+    timestamp,
+) -> Decimal:
+    """Settle up to remaining_balance toward a payment's unpaid late fine; returns amount used."""
+    if remaining_balance <= Decimal('0.00'):
+        return Decimal('0.00')
+    if (
+        not payment.is_late
+        or payment.fine_paid
+        or payment.is_fine_waived
+        or payment.gameweek.number in WAIVED_FINE_GAMEWEEKS
+        or not payment.check_is_late()
+    ):
+        return Decimal('0.00')
+
+    fine_due = payment.fine_balance_due
+    if fine_due <= Decimal('0.00'):
+        return Decimal('0.00')
+
+    fine_pay = min(remaining_balance, fine_due)
+    if fine_pay <= Decimal('0.00'):
+        return Decimal('0.00')
+
+    _record_allocation_and_payout(
+        transaction_obj=transaction_obj,
+        payment=payment,
+        amount=fine_pay,
+        allocation_type='LATE_FINE',
+        is_prize=is_prize,
+        timestamp=timestamp,
+    )
+    if fine_pay >= fine_due:
+        payment.fine_paid = True
+        payment.save(update_fields=['fine_paid'])
+    return fine_pay
+
+
 def allocate_payment_with_rollover(
     member: Member,
     start_gw: Gameweek = None,
@@ -88,7 +184,8 @@ def allocate_payment_with_rollover(
     notes: str = None,
     verified: bool = True,
     is_prize: bool = False,
-    transaction_obj: PaymentTransaction = None
+    transaction_obj: PaymentTransaction = None,
+    create_audit_log: bool = True,
 ) -> list:
     """
     Unified payment and prize rollover allocation engine:
@@ -156,30 +253,14 @@ def allocate_payment_with_rollover(
         for fine_p in unpaid_fine_payments:
             if remaining_balance <= Decimal('0.00'):
                 break
-            fine_due = fine_p.fine_balance_due
-            if fine_due <= Decimal('0.00'):
-                continue
-            fine_pay = min(remaining_balance, fine_due)
+            fine_pay = _settle_payment_fine(
+                transaction_obj=transaction_obj,
+                payment=fine_p,
+                remaining_balance=remaining_balance,
+                is_prize=is_prize,
+                timestamp=timestamp,
+            )
             if fine_pay > Decimal('0.00'):
-                TransactionAllocation.objects.create(
-                    transaction=transaction_obj,
-                    payment=fine_p,
-                    amount=fine_pay,
-                    allocation_type='LATE_FINE'
-                )
-                if is_prize:
-                    PrizePayout.objects.create(
-                        member=member,
-                        gameweek=fine_p.gameweek,
-                        transaction=transaction_obj,
-                        amount=fine_pay,
-                        payout_method='REINVESTED',
-                        notes=f"Reinvested prize into GW {fine_p.gameweek.number} late fine",
-                        disbursed_at=timestamp
-                    )
-                if fine_pay >= fine_due:
-                    fine_p.fine_paid = True
-                    fine_p.save(update_fields=['fine_paid'])
                 remaining_balance -= fine_pay
                 if fine_p not in created_payments:
                     created_payments.append(fine_p)
@@ -195,35 +276,15 @@ def allocate_payment_with_rollover(
             current_paid = existing_payment.amount_paid if existing_payment else Decimal('0.00')
 
             if current_paid >= standard_rate:
-                if (
-                    existing_payment
-                    and existing_payment.is_late
-                    and not existing_payment.fine_paid
-                    and not existing_payment.is_fine_waived
-                    and gw.number not in WAIVED_FINE_GAMEWEEKS
-                ):
-                    fine_due = existing_payment.fine_balance_due
-                    fine_pay = min(remaining_balance, fine_due)
+                if existing_payment:
+                    fine_pay = _settle_payment_fine(
+                        transaction_obj=transaction_obj,
+                        payment=existing_payment,
+                        remaining_balance=remaining_balance,
+                        is_prize=is_prize,
+                        timestamp=timestamp,
+                    )
                     if fine_pay > Decimal('0.00'):
-                        TransactionAllocation.objects.create(
-                            transaction=transaction_obj,
-                            payment=existing_payment,
-                            amount=fine_pay,
-                            allocation_type='LATE_FINE'
-                        )
-                        if is_prize:
-                            PrizePayout.objects.create(
-                                member=member,
-                                gameweek=gw,
-                                transaction=transaction_obj,
-                                amount=fine_pay,
-                                payout_method='REINVESTED',
-                                notes=f"Reinvested prize into GW {gw.number} late fine",
-                                disbursed_at=timestamp
-                            )
-                        if fine_pay >= fine_due:
-                            existing_payment.fine_paid = True
-                            existing_payment.save(update_fields=['fine_paid'])
                         remaining_balance -= fine_pay
                         if existing_payment not in created_payments:
                             created_payments.append(existing_payment)
@@ -266,7 +327,7 @@ def allocate_payment_with_rollover(
                                 existing_payment.mpesa_code = f"PRIZE / {mpesa_code}"
                         elif existing_payment.mpesa_code and mpesa_code not in existing_payment.mpesa_code:
                             existing_payment.mpesa_code = f"{existing_payment.mpesa_code}, {mpesa_code}"
-                        else:
+                        elif not existing_payment.mpesa_code:
                             existing_payment.mpesa_code = mpesa_code
 
                 if notes:
@@ -274,11 +335,13 @@ def allocate_payment_with_rollover(
 
                 existing_payment.verified = verified
 
-                TransactionAllocation.objects.create(
-                    transaction=transaction_obj,
+                _record_allocation_and_payout(
+                    transaction_obj=transaction_obj,
                     payment=existing_payment,
                     amount=allocating,
-                    allocation_type='CONTRIBUTION'
+                    allocation_type='CONTRIBUTION',
+                    is_prize=is_prize,
+                    timestamp=timestamp,
                 )
                 existing_payment.save()
                 target_payment = existing_payment
@@ -286,7 +349,7 @@ def allocate_payment_with_rollover(
             else:
                 if is_prize:
                     ref_code = "PRIZE-WINNINGS"
-                    custom_notes = notes or f"Funded via tournament prize winnings"
+                    custom_notes = notes or "Funded via tournament prize winnings"
                 else:
                     ref_suffix = " (Carryover)" if not is_first and mpesa_code else ""
                     ref_code = f"{mpesa_code}{ref_suffix}" if mpesa_code else None
@@ -302,67 +365,39 @@ def allocate_payment_with_rollover(
                     verified=verified,
                     notes=custom_notes
                 )
-                TransactionAllocation.objects.create(
-                    transaction=transaction_obj,
+                _record_allocation_and_payout(
+                    transaction_obj=transaction_obj,
                     payment=new_payment,
                     amount=allocating,
-                    allocation_type='CONTRIBUTION'
+                    allocation_type='CONTRIBUTION',
+                    is_prize=is_prize,
+                    timestamp=timestamp,
                 )
                 target_payment = new_payment
                 created_payments.append(new_payment)
 
-            if is_prize:
-                PrizePayout.objects.create(
-                    member=member,
-                    gameweek=gw,
-                    transaction=transaction_obj,
-                    amount=allocating,
-                    payout_method='REINVESTED',
-                    notes=f"Reinvested prize into GW {gw.number} contribution",
-                    disbursed_at=timestamp
-                )
-
             remaining_balance -= allocating
 
             # Settle late fine on this gameweek if applicable BEFORE rolling over to next gameweek!
-            if (
-                target_payment
-                and target_payment.is_late
-                and not target_payment.fine_paid
-                and not target_payment.is_fine_waived
-                and gw.number not in WAIVED_FINE_GAMEWEEKS
-            ):
-                fine_due = target_payment.fine_balance_due
-                fine_pay = min(remaining_balance, fine_due)
+            if target_payment:
+                fine_pay = _settle_payment_fine(
+                    transaction_obj=transaction_obj,
+                    payment=target_payment,
+                    remaining_balance=remaining_balance,
+                    is_prize=is_prize,
+                    timestamp=timestamp,
+                )
                 if fine_pay > Decimal('0.00'):
-                    TransactionAllocation.objects.create(
-                        transaction=transaction_obj,
-                        payment=target_payment,
-                        amount=fine_pay,
-                        allocation_type='LATE_FINE'
-                    )
-                    if is_prize:
-                        PrizePayout.objects.create(
-                            member=member,
-                            gameweek=gw,
-                            transaction=transaction_obj,
-                            amount=fine_pay,
-                            payout_method='REINVESTED',
-                            notes=f"Reinvested prize into GW {gw.number} late fine",
-                            disbursed_at=timestamp
-                        )
-                    if fine_pay >= fine_due:
-                        target_payment.fine_paid = True
-                        target_payment.save(update_fields=['fine_paid'])
                     remaining_balance -= fine_pay
 
-        source_desc = "prize winnings" if is_prize else f"payment of Ksh. {total_amount}"
-        start_gw_num = first_allocated_gw.number if first_allocated_gw else (candidate_gws[0].number if candidate_gws else 1)
-        AuditLog.objects.create(
-            action='PAYMENT_CREATED',
-            description=f"Processed {source_desc} for {member.manager_name} (Tx #{transaction_obj.id}). Allocated Ksh. {total_amount_dec - remaining_balance:,.2f} across {len(created_payments)} gameweeks starting GW {start_gw_num}.",
-            performed_by='Treasurer'
-        )
+        if create_audit_log:
+            source_desc = "prize winnings" if is_prize else f"payment of Ksh. {total_amount}"
+            start_gw_num = first_allocated_gw.number if first_allocated_gw else (candidate_gws[0].number if candidate_gws else 1)
+            AuditLog.objects.create(
+                action='PAYMENT_CREATED',
+                description=f"Processed {source_desc} for {member.manager_name} (Tx #{transaction_obj.id}). Allocated Ksh. {total_amount_dec - remaining_balance:,.2f} across {len(created_payments)} gameweeks starting GW {start_gw_num}.",
+                performed_by='Treasurer'
+            )
 
     return created_payments
 
@@ -558,6 +593,8 @@ def audit_and_fix_neglected_fines(member: Member = None) -> list:
     with transaction.atomic():
         for late_p in payments_qs:
             if late_p.is_fine_waived or late_p.gameweek.number < getattr(late_p.member, 'joined_gameweek', 1):
+                continue
+            if not late_p.check_is_late():
                 continue
             fine_needed = late_p.fine_balance_due
             if fine_needed <= Decimal('0.00'):

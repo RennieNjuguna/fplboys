@@ -41,6 +41,11 @@ class TreasuryConfig(models.Model):
 WAIVED_FINE_GAMEWEEKS = (1, 2, 19, 38)
 
 
+def is_prize_rollover_transaction(tx) -> bool:
+    """Returns True if a PaymentTransaction is a prize rollover conversion."""
+    return bool(tx and tx.transaction_type == 'PRIZE_ROLLOVER')
+
+
 class PaymentTransaction(models.Model):
     """
     Represents an original incoming M-Pesa payment or prize rollover transaction
@@ -78,21 +83,15 @@ class PaymentTransaction(models.Model):
         """
         Returns True if this specific transaction either:
         1. Settles a late fine (LATE_FINE / FINE allocation), or
-        2. Delivered a CONTRIBUTION allocation strictly after the target GW's kickoff (non-waived, non-pardoned).
+        2. Delivered a non-prize CONTRIBUTION allocation strictly after the target GW's kickoff (non-waived, non-pardoned).
+        Prize rollover (PRIZE_ROLLOVER) contributions never trigger late fines.
         """
         records = list(self.allocation_records.select_related('payment__gameweek', 'payment__member'))
         if records:
-            for r in records:
-                p = r.payment
-                gw = p.gameweek
-                if r.allocation_type in ('LATE_FINE', 'FINE'):
-                    return True
-                if gw.number in WAIVED_FINE_GAMEWEEKS or gw.number < getattr(p.member, 'joined_gameweek', 1):
-                    continue
-                if p.is_fine_waived:
-                    continue
-                if gw.start_time and self.timestamp_received and self.timestamp_received > gw.start_time:
-                    return True
+            if any(r.allocation_type in ('LATE_FINE', 'FINE') for r in records):
+                return True
+            return self.fines_triggered > Decimal('0.00')
+        if is_prize_rollover_transaction(self):
             return False
         return self.allocations.filter(is_late=True).exists()
 
@@ -109,6 +108,8 @@ class PaymentTransaction(models.Model):
         """Total late fines incurred on GWs where this specific transaction paid late (paid or unpaid)."""
         records = list(self.allocation_records.select_related('payment__gameweek', 'payment__member'))
         if not records:
+            if is_prize_rollover_transaction(self):
+                return Decimal('0.00')
             total = self.allocations.filter(is_late=True, fine_waived=False).aggregate(
                 models.Sum('late_fine_amount')
             )['late_fine_amount__sum']
@@ -124,6 +125,8 @@ class PaymentTransaction(models.Model):
             if r.allocation_type in ('LATE_FINE', 'FINE'):
                 seen_gws.add(gw.id)
                 total += r.amount
+                continue
+            if is_prize_rollover_transaction(self):
                 continue
             if gw.number in WAIVED_FINE_GAMEWEEKS or gw.number < getattr(p.member, 'joined_gameweek', 1):
                 continue
@@ -265,9 +268,11 @@ class Payment(models.Model):
 
     def check_is_late(self):
         """
-        Check if payment was received strictly after the gameweek starts (when the first match kicks off).
-        Waiver gameweeks (GW1, GW2, GW19, GW38) and GW pardons never incur late fines.
-        When TransactionAllocation records exist, evaluates exact timestamps of all CONTRIBUTION allocations.
+        Check if any non-prize payment was received strictly after the gameweek starts
+        (when the first match kicks off).
+        Waiver gameweeks (GW1, GW2, GW19, GW38), GW pardons, and prize rollover contributions
+        never incur late fines.
+        When TransactionAllocation records exist, evaluates exact timestamps of non-prize CONTRIBUTION allocations.
         """
         if self.gameweek and self.gameweek.number in WAIVED_FINE_GAMEWEEKS:
             return False
@@ -286,9 +291,18 @@ class Payment(models.Model):
             )
             if contrib_allocs:
                 return any(
-                    a.transaction and a.transaction.timestamp_received and a.transaction.timestamp_received > self.gameweek.start_time
+                    a.transaction
+                    and not is_prize_rollover_transaction(a.transaction)
+                    and a.transaction.timestamp_received
+                    and a.transaction.timestamp_received > self.gameweek.start_time
                     for a in contrib_allocs
                 )
+
+        if self.transaction_id and self.transaction:
+            if is_prize_rollover_transaction(self.transaction):
+                return False
+        elif 'PRIZE' in (self.mpesa_code or '').upper():
+            return False
 
         if self.timestamp_received:
             return self.timestamp_received > self.gameweek.start_time
