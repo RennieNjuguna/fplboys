@@ -246,11 +246,13 @@ def treasurer_portal_view(request):
         elif action == 'apply_winnings':
             # Manager using prize winnings to fund future gameweeks
             member_id = request.POST.get('member_id')
-            amount_str = request.POST.get('amount_to_apply', '150.00')
+            amount_str = (request.POST.get('amount_to_apply') or '').strip()
             start_gw_str = request.POST.get('start_gw')
 
             try:
                 member = get_object_or_404(Member, pk=member_id)
+                if not amount_str:
+                    raise ValueError("Please enter a valid amount to roll over.")
                 amount = Decimal(amount_str)
                 start_gw_num = int(start_gw_str) if start_gw_str else None
 

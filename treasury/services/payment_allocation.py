@@ -539,6 +539,9 @@ def apply_winnings_to_future_gameweeks(member: Member, amount_to_apply: Decimal,
     Applies a manager's cash prize winnings to cater for future unpaid gameweeks.
     Marks contributions with 'PRIZE-WINNINGS' and tracks reinvestments in PrizePayout.
     """
+    if amount_to_apply <= Decimal('0.00'):
+        raise ValueError("Rollover amount must be greater than Ksh. 0.00.")
+
     available = get_member_available_prize_balance(member)
     if amount_to_apply > available:
         raise ValueError(f"Cannot apply Ksh. {amount_to_apply}. Only Ksh. {available} available in prize winnings.")

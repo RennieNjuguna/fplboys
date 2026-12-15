@@ -7,6 +7,7 @@ from league.models import Member, Gameweek, GameweekResult
 from treasury.models import Payment, TreasuryConfig
 from treasury.services.pot_calculator import get_treasury_summary, get_member_financial_leaderboard
 from treasury.services.ledger_matrix import build_financial_ledger_matrix
+from treasury.services.payment_allocation import get_member_available_prize_balance
 
 
 class TreasuryFinancialTests(TestCase):
@@ -339,6 +340,81 @@ class TreasuryFinancialTests(TestCase):
         self.assertEqual(p4.amount_paid, Decimal('150.00'))
         self.assertEqual(p4.mpesa_code, 'PRIZE-WINNINGS')
         self.assertFalse(p4.is_late)
+
+    def test_apply_winnings_uncapped_amount_across_multiple_gameweeks(self):
+        """Roll Over to GWs supports any positive amount (including > 150) up to available winnings."""
+        GameweekResult.objects.create(
+            member=self.m1,
+            gameweek=self.gw1,
+            gw_points=90,
+            transfer_cost=0,
+            gw_prize_won=Decimal('250.00'),
+            league_rank=1,
+            is_top3=True
+        )
+        gw4 = Gameweek.objects.create(number=4, name="Gameweek 4", deadline_time=self.deadline + timedelta(days=7), status='upcoming')
+        gw5 = Gameweek.objects.create(number=5, name="Gameweek 5", deadline_time=self.deadline + timedelta(days=14), status='upcoming')
+
+        self.client.post('/treasury/unlock/', {'password': '@FPLBoyz254??', 'next': '/treasury/portal/'})
+
+        # Confirm portal template no longer caps rollover input at 150.00
+        portal_resp = self.client.get('/treasury/portal/')
+        self.assertEqual(portal_resp.status_code, 200)
+        self.assertNotContains(portal_resp, 'Math.min(avail, 150.00)')
+        self.assertContains(portal_resp, 'Avail: Ksh. 250')
+
+        # Roll over full 250.00 starting from GW4 -> 150.00 in GW4 and 100.00 in GW5
+        resp = self.client.post('/treasury/portal/', {
+            'action': 'apply_winnings',
+            'member_id': self.m1.id,
+            'amount_to_apply': '250.00',
+            'start_gw': '4',
+        })
+        self.assertEqual(resp.status_code, 302)
+
+        p4 = Payment.objects.get(member=self.m1, gameweek=gw4)
+        p5 = Payment.objects.get(member=self.m1, gameweek=gw5)
+        self.assertEqual(p4.amount_paid, Decimal('150.00'))
+        self.assertEqual(p5.amount_paid, Decimal('100.00'))
+        self.assertEqual(get_member_available_prize_balance(self.m1), Decimal('0.00'))
+
+    def test_apply_winnings_arbitrary_small_and_invalid_amounts(self):
+        """Roll Over to GWs accepts sub-1 amounts (e.g. 0.50) and rejects non-positive amounts."""
+        GameweekResult.objects.create(
+            member=self.m1,
+            gameweek=self.gw1,
+            gw_points=88,
+            transfer_cost=0,
+            gw_prize_won=Decimal('83.33'),
+            league_rank=3,
+            is_top3=True
+        )
+        gw4 = Gameweek.objects.create(number=4, name="Gameweek 4", deadline_time=self.deadline + timedelta(days=7), status='upcoming')
+        self.client.post('/treasury/unlock/', {'password': '@FPLBoyz254??', 'next': '/treasury/portal/'})
+
+        # Roll over Ksh. 0.50
+        resp = self.client.post('/treasury/portal/', {
+            'action': 'apply_winnings',
+            'member_id': self.m1.id,
+            'amount_to_apply': '0.50',
+            'start_gw': '4',
+        })
+        self.assertEqual(resp.status_code, 302)
+        p4 = Payment.objects.get(member=self.m1, gameweek=gw4)
+        self.assertEqual(p4.amount_paid, Decimal('0.50'))
+        self.assertEqual(get_member_available_prize_balance(self.m1), Decimal('82.83'))
+
+        # Non-positive amount should not modify payments or balance
+        resp_zero = self.client.post('/treasury/portal/', {
+            'action': 'apply_winnings',
+            'member_id': self.m1.id,
+            'amount_to_apply': '0',
+            'start_gw': '4',
+        })
+        self.assertEqual(resp_zero.status_code, 302)
+        p4.refresh_from_db()
+        self.assertEqual(p4.amount_paid, Decimal('0.50'))
+        self.assertEqual(get_member_available_prize_balance(self.m1), Decimal('82.83'))
 
     def test_partial_payment_ledger_status(self):
         """Paying Ksh. 83.33 results in PARTIAL status (66.67 fee balance pre-kickoff, +50 fine once GW starts)"""

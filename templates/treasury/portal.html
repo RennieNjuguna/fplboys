@@ -162,8 +162,8 @@
                             <option value="">-- Choose Winner --</option>
                             {% for item in members_winnings_list %}
                             {% if item.available_winnings > 0 %}
-                            <option value="{{ item.member.id }}" data-avail="{{ item.available_winnings }}">
-                                {{ item.member.manager_name }} (Avail: Ksh. {{ item.available_winnings|floatformat:0 }})
+                            <option value="{{ item.member.id }}" data-avail="{{ item.available_winnings|stringformat:'.2f' }}">
+                                {{ item.member.manager_name }} (Avail: Ksh. {{ item.available_winnings|floatformat:-2 }})
                             </option>
                             {% endif %}
                             {% endfor %}
@@ -201,8 +201,8 @@
                             <option value="">-- Choose Winner --</option>
                             {% for item in members_winnings_list %}
                             {% if item.available_winnings > 0 %}
-                            <option value="{{ item.member.id }}" data-avail="{{ item.available_winnings }}">
-                                {{ item.member.manager_name }} (Avail: Ksh. {{ item.available_winnings|floatformat:0 }})
+                            <option value="{{ item.member.id }}" data-avail="{{ item.available_winnings|stringformat:'.2f' }}">
+                                {{ item.member.manager_name }} (Avail: Ksh. {{ item.available_winnings|floatformat:-2 }})
                             </option>
                             {% endif %}
                             {% endfor %}
@@ -211,7 +211,7 @@
 
                     <div>
                         <label class="block text-[10px] font-bold text-gray-300 uppercase tracking-wider mb-1">Amount to Convert (Ksh.)</label>
-                        <input type="number" name="amount_to_apply" id="winnings-amount-input" step="0.01" value="150.00" min="1" required class="bg-gray-800 border border-purple-700/60 text-white text-xs font-mono font-bold rounded-xl focus:ring-fpl-green focus:border-fpl-green block w-full p-2.5">
+                        <input type="number" name="amount_to_apply" id="winnings-amount-input" step="0.01" min="0.01" placeholder="Enter amount" required class="bg-gray-800 border border-purple-700/60 text-white text-xs font-mono font-bold rounded-xl focus:ring-fpl-green focus:border-fpl-green block w-full p-2.5">
                     </div>
 
                     <div>
@@ -611,9 +611,10 @@
         const selectedOpt = select.options[select.selectedIndex];
         const avail = parseFloat(selectedOpt.getAttribute('data-avail') || '0');
         if (avail > 0) {
-            amountInput.max = avail;
+            amountInput.max = avail.toFixed(2);
             amountInput.value = avail.toFixed(2);
         } else {
+            amountInput.removeAttribute('max');
             amountInput.value = '0.00';
         }
     }
@@ -625,10 +626,11 @@
         const selectedOpt = select.options[select.selectedIndex];
         const avail = parseFloat(selectedOpt.getAttribute('data-avail') || '0');
         if (avail > 0) {
-            amountInput.max = avail;
-            amountInput.value = Math.min(avail, 150.00).toFixed(2);
+            amountInput.max = avail.toFixed(2);
+            amountInput.value = avail.toFixed(2);
         } else {
-            amountInput.value = '0.00';
+            amountInput.removeAttribute('max');
+            amountInput.value = '';
         }
     }
 
